@@ -1,0 +1,21 @@
+# Standalone benchmark for the parallel-simulation thesis (PLAN.md Phase 4):
+# drives the already-ported, pure world.c trace core (the SV_Move collision
+# hotpath) over a synthetic BSP hull, single-threaded vs all-cores, and proves
+# the parallel output is bit-identical to serial. std-only, no external deps.
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+quakecore = { path = "../quakecore" }
+
+[[bin]]
+name = "trace_bench"
+path = "src/main.rs"
+
+[[bin]]
+name = "entity_bench"
+path = "src/entity_bench.rs"

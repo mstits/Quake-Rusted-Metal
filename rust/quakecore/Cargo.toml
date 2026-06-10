@@ -1,0 +1,27 @@
+[package]
+name = "quakecore"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[lib]
+# staticlib → libquakecore.a for the C game binary; rlib → usable by difftest
+# and future Rust code as plain Rust functions.
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# The `engine` feature compiles the #[no_mangle] C-ABI exports (and exported
+# globals) that replace the retired C functions. build.sh enables it for the
+# game; the difftest harness depends on quakecore WITHOUT it, so the exports
+# never collide with the frozen C reference and never drag in engine FFI deps.
+engine = ["dep:tikv-jemallocator"]
+
+[dependencies]
+# jemalloc as the global allocator for the shipping engine only (the difftest
+# harness depends on quakecore without `engine`, keeping its allocator default).
+tikv-jemallocator = { version = "0.6", optional = true }
+
+[build-dependencies]
+bindgen = "0.71"
+cbindgen = "0.28"

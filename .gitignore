@@ -1,0 +1,45 @@
+# Build artifacts
+build/
+build_obj/
+build_cmake/
+*.o
+*.d
+quake_metal
+quake_rt.metallib
+*.dSYM/
+
+# Rust core port artifacts (rust/Cargo.lock IS tracked — staticlib ships in app)
+rust/target/
+rust/include/rust_core.h
+
+# Logs
+*.log
+
+# macOS
+.DS_Store
+._*
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xcuserstate
+
+# IDE
+.vscode/
+.idea/
+
+# Game data (proprietary — not included)
+id1/
+
+# Temporary test files (top-level one-offs; the tests/ dir IS tracked)
+/test_*.c
+/test_*.cpp
+/test_*.m
+/test_*.mm
+/a.out

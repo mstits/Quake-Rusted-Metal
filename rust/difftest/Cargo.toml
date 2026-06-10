@@ -1,0 +1,15 @@
+[package]
+name = "difftest"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+# Dev-only differential harness: links the C reference (compiled by the cc
+# crate in build.rs) and the Rust port (quakecore as an rlib) into one test
+# binary, then bit-compares them across fuzzed inputs. Not part of the game.
+[dependencies]
+quakecore = { path = "../quakecore" }
+
+[build-dependencies]
+cc = "1"

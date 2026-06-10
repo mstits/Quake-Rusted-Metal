@@ -1,0 +1,12 @@
+# Cargo workspace for the incremental Rust port of the Quake engine core.
+# `quakecore` is the shipping staticlib (libquakecore.a) linked into the game
+# by build.sh; `difftest` is the dev-only differential harness that compiles
+# the C reference and bit-compares it against the Rust port.
+[workspace]
+resolver = "2"
+members = ["quakecore", "difftest", "bench"]
+
+[profile.release]
+# -O3-equivalent; keep debug info so the linked archive matches build.sh's -g.
+opt-level = 3
+debug = true
