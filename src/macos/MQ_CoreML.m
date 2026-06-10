@@ -128,10 +128,14 @@ void MQ_CoreML_Shutdown(void) {
 // Denoiser — GPU-only, no CPU round-trip
 // ---------------------------------------------------------------------------
 //
-// Contract: input and output are both MTLTexture references. MPSImage
+// Contract: `cmdBuf` is the CALLER's in-flight command buffer; the blur
+// is encoded into it and ordered by the buffer itself, so there is no
+// commit and no CPU wait here (the old version ran on a private queue
+// and had to waitUntilCompleted to order against the caller's stream —
+// a full GPU round-trip stall in the middle of frame encode). MPSImage
 // filters require src != dst, so we always write to `output` and trust
 // the caller to blit back (vid_metal.cpp already does this at the
-// call site after a zero return).
+// call site after a zero return, on the same command buffer).
 //
 // Returns 0 on success so the caller skips its bilateral fallback;
 // returns -1 only if the module is uninitialized or the textures are
@@ -144,7 +148,8 @@ void MQ_CoreML_Shutdown(void) {
 // mathematically but blows out silhouettes when composited with DoF,
 // bloom, and other PostFX — the user saw exactly that in 1.3.0's first
 // run. Until we ship an edge-aware MPS variant, keep the bilateral path.
-int MQ_CoreML_Denoise(id<MTLTexture> input, id<MTLTexture> output,
+int MQ_CoreML_Denoise(id<MTLCommandBuffer> cmdBuf,
+                      id<MTLTexture> input, id<MTLTexture> output,
                       int width, int height) {
     static int optIn = -1;
     if (optIn < 0) {
@@ -153,19 +158,13 @@ int MQ_CoreML_Denoise(id<MTLTexture> input, id<MTLTexture> output,
     }
     if (!optIn) return -1;
 
-    if (!gaussianDenoiser || !coremlQueue || !input || !output) return -1;
+    if (!gaussianDenoiser || !cmdBuf || !input || !output) return -1;
     if (input == output) return -1; // MPS requires distinct src/dst
 
     @autoreleasepool {
-        id<MTLCommandBuffer> cmdBuf = [coremlQueue commandBuffer];
-        cmdBuf.label = @"MQ_CoreML_Denoise";
-
         [gaussianDenoiser encodeToCommandBuffer:cmdBuf
                                   sourceTexture:input
                              destinationTexture:output];
-
-        [cmdBuf commit];
-        [cmdBuf waitUntilCompleted];
         return 0;
     }
 }

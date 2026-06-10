@@ -33,6 +33,24 @@ flowchart TB
 
 ---
 
+## Session Status: Performance overhaul — split BLAS default, zero CPU stalls, honest benchmarking
+
+**Date:** June 10, 2026
+**Current State:** The renderer's per-frame acceleration-structure economy is rebuilt and the frame profile is now fully instrumented. Engine CPU cost per frame dropped from ~7 ms (BLAS-pipeline stall) + ~3 ms (encode/alloc churn) to **~0.3 ms total**; fullscreen timedemos run ~150-175 fps, bound by presentation-pipeline latency and GPU power states rather than engine work.
+
+- **`r_rt_split_blas` defaults ON** — the world BLAS builds once per map; only the (small) entity BLAS and a 2-instance IAS rebuild per frame, and the entity BLAS *refits* in place on stable-topology frames. The `r_gpuprofile` BuildRTX phase that read **6.9 ms/frame** (the IAS build's `waitUntilCompleted` draining the legacy whole-scene rebuild) now reads **0.3 ms**. All three CPU waits in the build path are replaced by a single `MTLSharedEvent` signaled after the IAS build, which the RT dispatch GPU-waits on.
+- **Split-path shader bug fixed** (the likely reason split was never enabled): only `triTexInfos[]` reads were instance-rebased; `indices[]`/`vertices[]` (normals, UVs) used the BLAS-local `primitive_id`, so entity hits sampled world-triangle UVs. All four hit sites (main/reflection/refraction/GI-bounce) now rebase every unified-buffer read. Also fixed: map changes never released the cached world BLAS.
+- **`MQUploadRing`** — every per-frame CPU→GPU buffer (RT vertex/index, TriTexInfo, dynamic lights, instance descriptors, entity BLAS buffers, particles) is a grow-only buffer triple-buffered to `MaxFramesInFlight`. `contents()` writes aren't hazard-tracked, so single-buffer reuse races in-flight GPU reads — the root cause of the earlier reverted reuse attempt. Sprites dropped their two-allocations-per-sprite-per-frame pattern for `setVertexBytes` + a static index strip.
+- **Occlusion rays use `accept_any_intersection`** — the three binary-visibility rays (key-light shadow, dynamic-light shadow, ReSTIR visibility) stop at the first hit instead of finding the nearest. Identical output, cheaper traversal.
+- **CoreML/MPS denoise is non-blocking** — encodes into the caller's command buffer instead of committing + waiting on a private queue mid-frame.
+- **Build flags** — `lto = "fat"` + `codegen-units = 1` (release profile), `target-cpu=native` (rust/.cargo/config.toml), `-mcpu=native` (build.sh). `verify_sim.sh` re-confirmed byte-exact after the toolchain change; the `sv_parallel 2` self-check buffers stopped allocating ~2 MB/frame.
+- **Honest benchmarking** — `tests/bench_timedemo.sh` (new `-timedemoexit` flag, per-demo mean/min/max/stdev, `MQ_BENCH_ARGS` for A/B). The harness forces fullscreen because **windowed presents are compositor-paced to ~100 fps** — a `sample` showed 92% of main-thread time in `nextDrawable`; every windowed timedemo reads ~99 fps no matter what the engine does. `r_gpuprofile` now separates semaphore wait / drawable wait / CPU encode / true GPU time per command buffer.
+- **Verified** — `verify_sim.sh` bit-identical (600 frames), `sv_parallel 2` self-check clean, eyes-on screenshot review across demo1/demo2 (entities, world, particles, shadows, HUD), which also clears the eyes-on render check owed from the migration endgame.
+
+Deferred with reasons: entity-island `think` partitioning (mod-compat risk, PIVOT.md), findradius spatial index (must preserve edict-order results for demo determinism), quality-knob fps (internal RT resolution — a visual tradeoff, not a free win).
+
+---
+
 ## Session Status: Migration endgame — the render front-end is Rust, 2 C files remain
 
 **Date:** June 10, 2026
@@ -192,11 +210,16 @@ Removed 34 dead source files (−20,863 lines):
 
 ## Current Performance
 
+Measured via `tests/bench_timedemo.sh` (fullscreen — windowed timedemos
+are compositor-capped at ~100 fps and don't reflect engine cost):
+
 | Test | Result |
 |------|--------|
-| `timedemo demo1` (e1m1) | ~115 fps (RT + PostFX) |
-| `timedemo demo2` (e1m4) | ~130 fps (RT + PostFX) |
-| Build time | ~8 seconds (incremental: <1s) |
+| `timedemo demo1` (e1m1) | ~150-175 fps (RT + PostFX, fullscreen) |
+| `timedemo demo2` (e1m4) | ~150-175 fps (RT + PostFX, fullscreen) |
+| Engine CPU per frame | ~0.3 ms (BuildRTX 0.23 + encode 0.06, `r_gpuprofile 1`) |
+| GPU compute per frame | ~3.4-5.5 ms (RT dispatch + denoise; DVFS-dependent) |
+| Build time | ~8 seconds (incremental: <1s; fat-LTO Rust relink adds ~30s when quakecore changes) |
 
 > The former "software-only compositing" baseline is gone — the software
 > rasterizer was deleted and the renderer is path-traced-only.

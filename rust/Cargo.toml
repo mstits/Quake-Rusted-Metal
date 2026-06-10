@@ -10,3 +10,9 @@ members = ["quakecore", "difftest", "bench"]
 # -O3-equivalent; keep debug info so the linked archive matches build.sh's -g.
 opt-level = 3
 debug = true
+# Whole-archive LTO + a single codegen unit: libquakecore.a is one staticlib
+# consumed by a C linker, so cross-module inlining only happens here, not at
+# final link. Costs rebuild time, not correctness — verify_sim.sh stays the
+# byte-exact gate after any toolchain-flag change.
+lto = "fat"
+codegen-units = 1

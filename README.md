@@ -123,16 +123,31 @@ Features are categorized honestly:
 
 ## Performance
 
-Benchmarked on M4 Max, 640×480 internal RT resolution -> 1280x960 MetalFX display resolution:
+Measure with the bench harness — it forces fullscreen, which matters:
+windowed presents go through the WindowServer compositor, which paces
+`nextDrawable` to the panel's adaptive refresh (~100 Hz), so every
+windowed timedemo reads ~99 fps regardless of engine cost.
 
-| Demo | FPS | Description |
-| --- | --- | --- |
-| demo1 (e1m1) | **~180-220** | The Slipgate Complex — tight corridors |
-| demo2 (e1m4) | **~250+** | The Grisly Grotto — large open caverns |
-| demo3 (loop) | **~180-260** | Mixed indoor/outdoor geometry |
+```sh
+./tests/bench_timedemo.sh                              # 3 runs each of demo1/2/3
+MQ_BENCH_ARGS="+r_rt_split_blas 0" ./tests/bench_timedemo.sh 5 demo1   # A/B a cvar
+```
+
+Representative fullscreen results (M4, 640×480 internal RT → MetalFX
+temporal upscale, all effects active): **~150-175 fps** across
+demo1/demo2/demo3. The frame is presentation/GPU-latency bound — engine
+CPU cost per frame is ~0.3 ms (`r_gpuprofile 1` prints the full split:
+BuildRTX phases, semaphore/drawable waits, CPU encode, and true GPU time
+per command buffer).
+
+Per-frame acceleration-structure work is the headline economy: the world
+BLAS is cached per map (`r_rt_split_blas 1`, the default), only the small
+entity BLAS refits per frame, and no CPU wait exists anywhere in the
+build path — the legacy whole-scene rebuild cost ~6.5-6.9 ms/frame of the
+same budget.
 
 > [!NOTE]
-> These benchmarks reflect the engine running at full tilt: Path-Traced GI, Neural Denoising, MetalFX Temporal Upscaling, ACES Tonemapping, CRT Scanlines, and Parallel Command Encoding all active.
+> Benchmarks reflect the engine at full tilt: Path-Traced GI, Neural Denoising, MetalFX Temporal Upscaling, ACES Tonemapping, CRT Scanlines, and Parallel Command Encoding all active.
 
 ---
 
@@ -241,7 +256,8 @@ Beyond Quake's classic console variables, the Apple Silicon port adds:
 | `sv_simprof` | 0 | Once-a-second `SV_Physics` ms/frame readout |
 | `r_svgf` | 0 | 0 off · 1 temporal reprojection · 2 full variance-guided SVGF |
 | `r_frameinterp` | 0 | MetalFX Frame Interpolation encode pass (macOS 15+) |
-| `r_rt_split_blas` | 0 | Split world + entity BLAS with 2-instance IAS + metadata offset indirection |
+| `r_rt_split_blas` | 1 | Split world (cached per map) + entity BLAS with 2-instance IAS + offset indirection; 0 = legacy whole-scene BLAS |
+| `r_gpuprofile` | 0 | 60-frame avg perf split: BuildRTX phases + semaphore/drawable/encode/GPU times |
 | `r_restir` | 0 | ReSTIR DI reservoir sampling over emissive world triangles |
 | `vid_vsync` | 0 | `CAMetalLayer.displaySyncEnabled` |
 | `vid_fullscreen` | 0 | Toggle native fullscreen via `-[NSWindow toggleFullScreen:]` |

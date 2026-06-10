@@ -10,9 +10,12 @@ set -eo pipefail
 # in a real development environment, we would fix these or use specific flags.
 CXX="clang++"
 CC="clang"
-CFLAGS="-O3 -g -std=c11 -I. -I./src/core -I./src/macos -I./metal-cpp -I./rust/include -Wno-everything"
-CXXFLAGS="-O3 -g -std=c++17 -fobjc-arc -I. -I./src/core -I./src/macos -I./metal-cpp -I./rust/include -Wno-everything"
-OBJCFLAGS="-O3 -g -std=c11 -fobjc-arc -I. -I./src/core -I./src/macos -I./metal-cpp -I./rust/include -Wno-everything"
+# -mcpu=native: schedule for the build machine's core (apple-m1 is the arm64
+# floor; this picks up the real one). Matches the Rust side's target-cpu=native
+# in rust/.cargo/config.toml.
+CFLAGS="-O3 -g -mcpu=native -std=c11 -I. -I./src/core -I./src/macos -I./metal-cpp -I./rust/include -Wno-everything"
+CXXFLAGS="-O3 -g -mcpu=native -std=c++17 -fobjc-arc -I. -I./src/core -I./src/macos -I./metal-cpp -I./rust/include -Wno-everything"
+OBJCFLAGS="-O3 -g -mcpu=native -std=c11 -fobjc-arc -I. -I./src/core -I./src/macos -I./metal-cpp -I./rust/include -Wno-everything"
 LDFLAGS="-framework Foundation -framework Metal -framework QuartzCore -framework GameController -framework CoreHaptics -framework Network -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework AppKit -framework MetalKit"
 
 # Weak-link frameworks not on all macOS versions

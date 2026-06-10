@@ -26,6 +26,7 @@ extern "C" {
 #include <string>
 #include <fstream>
 #include <unordered_map>
+#include <atomic>
 
 #include "vid_metal.hpp"
 #include "Metal_Settings.h"
@@ -36,7 +37,7 @@ extern "C" void MQ_ParallelFor(size_t count, size_t stride,
                                 void (^block)(size_t index));
 
 // CoreML neural pipeline (from MQ_CoreML.m)
-extern "C" int MQ_CoreML_Denoise(void* input, void* output, int width, int height);
+extern "C" int MQ_CoreML_Denoise(void* cmdBuf, void* input, void* output, int width, int height);
 extern "C" int MQ_CoreML_UpscaleTexture(const unsigned char* inputPixels, unsigned char* outputPixels, int inW, int inH);
 extern "C" double Sys_FloatTime(void); // engine wall-clock timer (for r_gpuprofile)
 
@@ -130,11 +131,14 @@ static MetalFX::SpatialScaler*  _pSpatialScaler;
 static CA::MetalLayer*          _pMetalLayer;
 static int                      _currentFrame = 0;
 static const int                MaxFramesInFlight = 3;
-// GPU frame profiling (r_gpuprofile): last measured GPU execution time (ms) of
-// the RT/compute buffer and the composite/HUD buffer, set from their completion
-// handlers. Compared against CPU wall time in VID_Update to split the frame.
-static double                   _gpuComputeMs = 0.0;
-static double                   _gpuRenderMs  = 0.0;
+// GPU frame profiling (r_gpuprofile): GPU execution time of the RT/compute
+// buffer and the composite/HUD buffer, accumulated (µs) from their completion
+// handlers — those fire on Metal's completion threads, hence the atomics.
+// VID_Update averages and resets them in the 60-frame profile print.
+static std::atomic<uint64_t>    _gpuComputeUs{0};
+static std::atomic<uint64_t>    _gpuRenderUs{0};
+static std::atomic<uint32_t>    _gpuComputeN{0};
+static std::atomic<uint32_t>    _gpuRenderN{0};
 static short* _pZBufferMem;
 static byte*  _pSurfCacheMem;
 static MTL::Buffer* _pRTVertexBuffer = nullptr;
@@ -350,6 +354,33 @@ struct SkinAtlasEntry {
 };
 static std::vector<std::pair<model_t*, SkinAtlasEntry>> _skinAtlasCache;
 
+// Grow-only, triple-buffered upload ring for the per-frame RT buffers.
+//
+// Why a ring and not a single reused buffer: contents() writes are NOT
+// hazard-tracked, and with MaxFramesInFlight=3 the CPU can be two frames
+// ahead of the GPU — a single reused buffer gets rewritten while a prior
+// frame's BLAS build / RT dispatch is still reading it. That race is the
+// likely root cause of the visual regressions that got the first
+// buffer-reuse attempt reverted. Three slots rotated per BuildRTXWorld
+// call guarantee a slot is only rewritten after its frame's GPU work
+// retired. Capacity is grow-only with 1.5× headroom; consumers must take
+// their sizes from the live element counts, never from buffer length.
+struct MQUploadRing {
+    MTL::Buffer* buf[MaxFramesInFlight] = {};
+    size_t       cap[MaxFramesInFlight] = {};
+    MTL::Buffer* write(int slot, const void* data, size_t len) {
+        if (!len) return nullptr;
+        if (cap[slot] < len) {
+            if (buf[slot]) buf[slot]->release();
+            size_t newCap = len + len / 2;
+            buf[slot] = _pDevice->newBuffer(newCap, MTL::ResourceStorageModeShared);
+            cap[slot] = newCap;
+        }
+        memcpy(buf[slot]->contents(), data, len);
+        return buf[slot];
+    }
+};
+
 static void BuildRTXWorld() {
     if (!cl.worldmodel) return;
     // Comprehensive BSP validity check — catches freed/partial models.
@@ -387,9 +418,17 @@ static void BuildRTXWorld() {
         _worldIndices.clear();
         _worldTriTexInfos.clear();
         _worldAnimInfos.clear();
-        // Release old acceleration structure
+        // Release old acceleration structures — including the split-path
+        // world/entity caches, or the next map would traverse the previous
+        // map's cached world BLAS (the split build only runs on !_pWorldBLAS).
         if (_pRTBLAS) { _pRTBLAS->release(); _pRTBLAS = nullptr; }
         if (_pRTInstancedAS) { _pRTInstancedAS->release(); _pRTInstancedAS = nullptr; }
+        if (_pWorldBLAS)        { _pWorldBLAS->release();        _pWorldBLAS = nullptr; }
+        if (_pEntityBLAS)       { _pEntityBLAS->release();       _pEntityBLAS = nullptr; }
+        if (_pWorldBLASVBuffer) { _pWorldBLASVBuffer->release(); _pWorldBLASVBuffer = nullptr; }
+        if (_pWorldBLASIBuffer) { _pWorldBLASIBuffer->release(); _pWorldBLASIBuffer = nullptr; }
+        _pEntityBLASVBuffer = nullptr; // ring-owned aliases — never released here
+        _pEntityBLASIBuffer = nullptr;
         if (_pTextureAtlas) { _pTextureAtlas->release(); _pTextureAtlas = nullptr; }
         // CRITICAL: Return now. Rebuild on NEXT frame when BSP data is fully valid.
         return;
@@ -1142,25 +1181,35 @@ static void BuildRTXWorld() {
     if (frameVertices.empty()) return;
     
     // === Phase 6: Build BLAS (every frame with entities) ===
-    // Unified BLAS by design — splitting world and entities into separate
-    // BLAS objects breaks the 1:1 primitive_id → TriTexInfo mapping the
-    // shader depends on (see TECHNICAL.md, "Why the indirection"). Instead,
-    // keep geometry in a single BLAS and eliminate the per-frame buffer
-    // allocation churn via grow-only reuse below.
+    // Split-vs-unified decision up front; the IAS phase below consumes it.
     //
-    // Frame-to-frame refit: if the triangle count hasn't changed we can
-    // refit the existing BLAS in place instead of rebuilding from
-    // scratch — 3-5× faster on Apple Silicon. Stable-topology frames
-    // (monsters breathing, projectiles flying) hit this path.
+    //   Split (the default): the world BLAS is cached per map, so the
+    //   per-frame GPU build work is just the small entity BLAS plus a
+    //   2-instance IAS. This is what removed the whole-scene BLAS rebuild
+    //   that used to dominate the frame (~6.5ms in the BuildRTX 'ias'
+    //   phase, which was really a CPU wait draining that rebuild). The
+    //   shader rebases EVERY unified-buffer read (indices/vertices/
+    //   triTexInfos) through instanceOffsets[instance_id], so both modes
+    //   run the same shader (TECHNICAL.md, "Why the indirection").
+    //
+    //   Unified (r_rt_split_blas 0): one whole-scene BLAS, refit in place
+    //   on stable-topology frames, full rebuild otherwise.
+    cvar_t *splitCvar = Cvar_FindVar((char*)"r_rt_split_blas");
+    bool useSplit = (splitCvar && splitCvar->value != 0.0f) &&
+                    !_worldVertices.empty() &&
+                    frameVertices.size() >= _worldVertices.size();
+
+    // Frame-to-frame refit (unified path): if the triangle count hasn't
+    // changed we can refit the existing BLAS in place instead of
+    // rebuilding from scratch — 3-5× faster on Apple Silicon. Stable-
+    // topology frames (monsters breathing, projectiles flying) hit this.
     static uint32_t _lastBLASTriCount = 0;
-    bool canRefit = (_pRTBLAS != nullptr) &&
+    bool canRefit = !useSplit && (_pRTBLAS != nullptr) &&
                     ((uint32_t)(frameIndices.size() / 3) == _lastBLASTriCount) &&
                     _lastBLASTriCount > 0;
-    if (!canRefit && _pRTBLAS) { _pRTBLAS->release(); _pRTBLAS = nullptr; }
+    if (!canRefit && _pRTBLAS) { _pRTBLAS->release(); _pRTBLAS = nullptr; _lastBLASTriCount = 0; }
     if (_pRTInstanceBuffer) { _pRTInstanceBuffer->release(); _pRTInstanceBuffer = nullptr; }
     if (_pRTInstancedAS) { _pRTInstancedAS->release(); _pRTInstancedAS = nullptr; }
-    if (_pTriTexInfoBuffer) _pTriTexInfoBuffer->release();
-    if (_pDynLightBuffer) _pDynLightBuffer->release();
 
     // Guard against empty geometry (can happen during map transitions)
     if (frameVertices.empty() || frameIndices.empty() || frameIndices.size() < 3) {
@@ -1170,97 +1219,89 @@ static void BuildRTXWorld() {
 
     double _phT1 = Sys_FloatTime(); // [profile] gather done
 
-    // Per-frame allocation (the original pattern). The buffer-reuse
-    // optimization caused visual regressions when the BLAS descriptor
-    // referenced a buffer whose size didn't match the live contents,
-    // so reverting for now. The churn is real but correctness wins.
-    if (_pRTVertexBuffer) _pRTVertexBuffer->release();
-    if (_pRTIndexBuffer)  _pRTIndexBuffer->release();
-    _pRTVertexBuffer = _pDevice->newBuffer(frameVertices.data(), frameVertices.size() * sizeof(RTVertex), MTL::ResourceStorageModeShared);
-    _pRTIndexBuffer  = _pDevice->newBuffer(frameIndices.data(),  frameIndices.size()  * sizeof(uint32_t), MTL::ResourceStorageModeShared);
+    // Upload the per-frame buffers through the grow-only triple-buffered
+    // rings (see MQUploadRing above) — no per-frame newBuffer churn, and
+    // no rewrite-while-GPU-reads race because a slot is only reused three
+    // frames later. The named globals are non-owning aliases of the
+    // current slot; the rings own the allocations.
+    static MQUploadRing _vertRing, _idxRing, _ttiRing, _dynRing, _instRing,
+                        _entVRing, _entIRing;
+    static int _ringSlot = 0;
+    _ringSlot = (_ringSlot + 1) % MaxFramesInFlight;
+
+    // These unified vertex/index buffers upload in BOTH modes: the shader
+    // reads normals and UVs through them via the rebased global prim id
+    // even when traversal runs against the split BLAS pair.
+    _pRTVertexBuffer = _vertRing.write(_ringSlot, frameVertices.data(), frameVertices.size() * sizeof(RTVertex));
+    _pRTIndexBuffer  = _idxRing.write(_ringSlot, frameIndices.data(),  frameIndices.size()  * sizeof(uint32_t));
     _rtIndexCount = (uint32_t)frameIndices.size();
-    
-    auto* geomDesc = MTL::AccelerationStructureTriangleGeometryDescriptor::alloc()->init();
-    geomDesc->setVertexBuffer(_pRTVertexBuffer); geomDesc->setVertexStride(sizeof(RTVertex));
-    geomDesc->setIndexBuffer(_pRTIndexBuffer); geomDesc->setIndexType(MTL::IndexTypeUInt32);
-    geomDesc->setTriangleCount(_rtIndexCount / 3);
 
-    auto* accelDesc = MTL::PrimitiveAccelerationStructureDescriptor::alloc()->init();
-    accelDesc->setGeometryDescriptors(NS::Array::array((NS::Object*)geomDesc));
-    // Flag the BLAS as refit-capable at first build so later frames can
-    // use refitAccelerationStructure instead of a full rebuild.
-    accelDesc->setUsage(MTL::AccelerationStructureUsageRefit);
-    MTL::AccelerationStructureSizes sizes = _pDevice->accelerationStructureSizes(accelDesc);
-    if (!canRefit) {
-        _pRTBLAS = _pDevice->newAccelerationStructure(sizes.accelerationStructureSize);
-    }
-    auto* scratchBuffer = _pDevice->newBuffer(
-        canRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize,
-        MTL::ResourceStorageModePrivate);
+    if (!useSplit) {
+        auto* geomDesc = MTL::AccelerationStructureTriangleGeometryDescriptor::alloc()->init();
+        geomDesc->setVertexBuffer(_pRTVertexBuffer); geomDesc->setVertexStride(sizeof(RTVertex));
+        geomDesc->setIndexBuffer(_pRTIndexBuffer); geomDesc->setIndexType(MTL::IndexTypeUInt32);
+        geomDesc->setTriangleCount(_rtIndexCount / 3);
 
-    // Async BLAS build / refit on a dedicated command buffer with GPU
-    // event sync. Refit reuses the existing BVH topology and only
-    // updates primitive AABBs, which on Apple Silicon is 3-5× faster
-    // than a full rebuild.
-    auto* blasCmdBuf = _pCommandQueue->commandBuffer();
-    blasCmdBuf->setLabel(NS::String::string(canRefit ? "BLAS Refit" : "BLAS Build",
-                                            NS::UTF8StringEncoding));
-    auto* accelEnc = blasCmdBuf->accelerationStructureCommandEncoder();
-    if (canRefit) {
-        accelEnc->refitAccelerationStructure(_pRTBLAS, accelDesc, _pRTBLAS, scratchBuffer, 0);
-    } else {
-        accelEnc->buildAccelerationStructure(_pRTBLAS, accelDesc, scratchBuffer, 0);
+        auto* accelDesc = MTL::PrimitiveAccelerationStructureDescriptor::alloc()->init();
+        accelDesc->setGeometryDescriptors(NS::Array::array((NS::Object*)geomDesc));
+        // Flag the BLAS as refit-capable at first build so later frames can
+        // use refitAccelerationStructure instead of a full rebuild.
+        accelDesc->setUsage(MTL::AccelerationStructureUsageRefit);
+        MTL::AccelerationStructureSizes sizes = _pDevice->accelerationStructureSizes(accelDesc);
+        if (!canRefit) {
+            _pRTBLAS = _pDevice->newAccelerationStructure(sizes.accelerationStructureSize);
+        }
+        auto* scratchBuffer = _pDevice->newBuffer(
+            canRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize,
+            MTL::ResourceStorageModePrivate);
+
+        // Async BLAS build / refit. No CPU wait and no event signal here:
+        // the IAS build below commits to the same queue (ordered after
+        // this by commit order + hazard tracking on the BLAS) and signals
+        // the shared event the RT dispatch waits on.
+        auto* blasCmdBuf = _pCommandQueue->commandBuffer();
+        blasCmdBuf->setLabel(NS::String::string(canRefit ? "BLAS Refit" : "BLAS Build",
+                                                NS::UTF8StringEncoding));
+        auto* accelEnc = blasCmdBuf->accelerationStructureCommandEncoder();
+        if (canRefit) {
+            accelEnc->refitAccelerationStructure(_pRTBLAS, accelDesc, _pRTBLAS, scratchBuffer, 0);
+        } else {
+            accelEnc->buildAccelerationStructure(_pRTBLAS, accelDesc, scratchBuffer, 0);
+        }
+        accelEnc->endEncoding();
+        _lastBLASTriCount = (uint32_t)(frameIndices.size() / 3);
+        blasCmdBuf->commit(); // Non-blocking! GPU works in parallel
+
+        scratchBuffer->release(); accelDesc->release(); geomDesc->release();
     }
-    accelEnc->endEncoding();
-    _lastBLASTriCount = (uint32_t)(frameIndices.size() / 3);
-    
-    // Signal shared event when BLAS build completes — RT compute will wait
-    // on this. Event is owned at module scope (see top of file) so
-    // VID_Shutdown can release it; previously the function-static leaked.
-    if (!_blasEvent) _blasEvent = _pDevice->newSharedEvent();
-    _blasEventValue++;
-    ((void (*)(id, SEL, id, uint64_t))objc_msgSend)((id)blasCmdBuf,
-        sel_registerName("encodeSignalEvent:value:"), (id)_blasEvent, _blasEventValue);
-    blasCmdBuf->commit(); // Non-blocking! GPU works in parallel
-    
-    // Store event info for RT compute to wait on
-    _rtBLASEvent = _blasEvent;
-    _rtBLASEventValue = _blasEventValue;
-    
-    scratchBuffer->release(); accelDesc->release(); geomDesc->release();
-    _pTriTexInfoBuffer = _pDevice->newBuffer(frameTriTexInfos.data(), frameTriTexInfos.size() * sizeof(TriTexInfo), MTL::ResourceStorageModeShared);
-    if (_numActiveLights > 0)
-        _pDynLightBuffer = _pDevice->newBuffer(gpuLights, _numActiveLights * sizeof(GPUDynLight), MTL::ResourceStorageModeShared);
-    else
-        _pDynLightBuffer = nullptr;
+    _pTriTexInfoBuffer = _ttiRing.write(_ringSlot, frameTriTexInfos.data(), frameTriTexInfos.size() * sizeof(TriTexInfo));
+    _pDynLightBuffer = (_numActiveLights > 0)
+        ? _dynRing.write(_ringSlot, gpuLights, _numActiveLights * sizeof(GPUDynLight))
+        : nullptr;
 
     double _phT2 = Sys_FloatTime(); // [profile] BLAS+alloc done
 
     // === Phase 7: Build the IAS that the RT shader reads ===
     //
-    // Two paths:
+    // Two paths (decided by useSplit above):
     //
-    //   Default (r_rt_split_blas == 0): wrap the unified BLAS in a
+    //   Split (default): a cached world BLAS + a per-frame entity BLAS
+    //   become two instances in the IAS. offsets = [0, _worldTriCount]
+    //   so the shader can land the right TriTexInfo for either
+    //   instance's primitive_id. The world BLAS is rebuilt only on map
+    //   change (detected by triggering the _worldGeomBuilt flag above).
+    //
+    //   Unified (r_rt_split_blas 0): wrap the unified BLAS in a
     //   1-instance IAS. offsets = [0]. Semantically equivalent to the
     //   original direct-BLAS dispatch with one extra BVH traversal
     //   level.
-    //
-    //   Split  (r_rt_split_blas == 1): a cached world BLAS + a
-    //   per-frame entity BLAS become two instances in the IAS. offsets
-    //   = [0, _worldTriCount] so the shader can land the right
-    //   TriTexInfo for either instance's primitive_id. The world BLAS
-    //   is rebuilt only on map change (detected by triggering the
-    //   _worldGeomBuilt flag above).
 
     if (_pRTInstancedAS) { _pRTInstancedAS->release(); _pRTInstancedAS = nullptr; }
-    if (_pInstanceDescBuffer) { _pInstanceDescBuffer->release(); _pInstanceDescBuffer = nullptr; }
+    _pInstanceDescBuffer = nullptr; // ring-owned; rebound below
 
     if (!_pInstanceOffsetsBuffer) {
         _pInstanceOffsetsBuffer = _pDevice->newBuffer(sizeof(uint32_t) * 2, MTL::ResourceStorageModeShared);
     }
-
-    cvar_t *splitCvar = Cvar_FindVar((char*)"r_rt_split_blas");
-    bool wantSplit = (splitCvar && splitCvar->value != 0.0f);
 
     // Identity transform reused for both single- and multi-instance
     // IAS builds.
@@ -1278,10 +1319,8 @@ static void BuildRTXWorld() {
     };
 
     auto buildIAS = [&](NS::Array* blasArray, const void* descs, int descCount) {
-        _pInstanceDescBuffer = _pDevice->newBuffer(
-            descs,
-            descCount * sizeof(MTL::AccelerationStructureInstanceDescriptor),
-            MTL::ResourceStorageModeShared);
+        _pInstanceDescBuffer = _instRing.write(_ringSlot, descs,
+            descCount * sizeof(MTL::AccelerationStructureInstanceDescriptor));
 
         auto* iasDesc = MTL::InstanceAccelerationStructureDescriptor::alloc()->init();
         iasDesc->setInstancedAccelerationStructures(blasArray);
@@ -1298,14 +1337,25 @@ static void BuildRTXWorld() {
         auto* iasEnc = iasCmdBuf->accelerationStructureCommandEncoder();
         iasEnc->buildAccelerationStructure(_pRTInstancedAS, iasDesc, iasScratch, 0);
         iasEnc->endEncoding();
-        iasCmdBuf->commit();
-        iasCmdBuf->waitUntilCompleted();
+
+        // Signal the shared event AFTER the IAS build — the RT dispatch
+        // encodes a GPU-side wait on it, so no CPU wait is needed. Every
+        // BLAS build this IAS references commits earlier on the same
+        // queue, so the signal implies the whole AS chain is ready.
+        // (Event is owned at module scope so VID_Shutdown can release it.)
+        if (!_blasEvent) _blasEvent = _pDevice->newSharedEvent();
+        _blasEventValue++;
+        ((void (*)(id, SEL, id, uint64_t))objc_msgSend)((id)iasCmdBuf,
+            sel_registerName("encodeSignalEvent:value:"), (id)_blasEvent, _blasEventValue);
+        iasCmdBuf->commit(); // Non-blocking — the wait moved to the GPU.
+        _rtBLASEvent = _blasEvent;
+        _rtBLASEventValue = _blasEventValue;
 
         iasScratch->release();
         iasDesc->release();
     };
 
-    if (wantSplit && !_worldVertices.empty() && frameVertices.size() > _worldVertices.size()) {
+    if (useSplit) {
         // --- Split path ---
         // World BLAS — cached; rebuild only when the world geometry was
         // re-collected (map change).
@@ -1332,8 +1382,7 @@ static void BuildRTXWorld() {
             auto* wEnc = wCmd->accelerationStructureCommandEncoder();
             wEnc->buildAccelerationStructure(_pWorldBLAS, wDesc, wScratch, 0);
             wEnc->endEncoding();
-            wCmd->commit();
-            wCmd->waitUntilCompleted();
+            wCmd->commit(); // ordered before the IAS build by commit order
             wScratch->release(); wDesc->release(); wGeom->release();
             _worldTriCount = worldTris;
         }
@@ -1348,33 +1397,54 @@ static void BuildRTXWorld() {
             entIdx.push_back(frameIndices[i] - (uint32_t)worldV);
         }
 
-        if (_pEntityBLAS)        { _pEntityBLAS->release();        _pEntityBLAS = nullptr; }
-        if (_pEntityBLASVBuffer) { _pEntityBLASVBuffer->release(); _pEntityBLASVBuffer = nullptr; }
-        if (_pEntityBLASIBuffer) { _pEntityBLASIBuffer->release(); _pEntityBLASIBuffer = nullptr; }
+        // Entity refit: same pattern as the unified path's canRefit — when
+        // the entity triangle count is unchanged (monsters animating in
+        // place, projectiles flying), refit the existing BLAS instead of a
+        // full rebuild. Anchored on _pEntityBLAS existence, so map changes
+        // and mode switches (which release it) always fall back to build.
+        static uint32_t _lastEntityTriCount = 0;
+        uint32_t entityTris = (uint32_t)(entIdx.size() / 3);
+        bool entCanRefit = (_pEntityBLAS != nullptr) && entityTris > 0 &&
+                           entityTris == _lastEntityTriCount;
+        if (!entCanRefit && _pEntityBLAS) { _pEntityBLAS->release(); _pEntityBLAS = nullptr; _lastEntityTriCount = 0; }
+        _pEntityBLASVBuffer = nullptr; // ring-owned; rebound below
+        _pEntityBLASIBuffer = nullptr;
 
         if (entIdx.size() >= 3) {
-            _pEntityBLASVBuffer = _pDevice->newBuffer(entVerts.data(), entVerts.size() * sizeof(RTVertex), MTL::ResourceStorageModeShared);
-            _pEntityBLASIBuffer = _pDevice->newBuffer(entIdx.data(),    entIdx.size()    * sizeof(uint32_t), MTL::ResourceStorageModeShared);
+            _pEntityBLASVBuffer = _entVRing.write(_ringSlot, entVerts.data(), entVerts.size() * sizeof(RTVertex));
+            _pEntityBLASIBuffer = _entIRing.write(_ringSlot, entIdx.data(),    entIdx.size()    * sizeof(uint32_t));
 
             auto* eGeom = MTL::AccelerationStructureTriangleGeometryDescriptor::alloc()->init();
             eGeom->setVertexBuffer(_pEntityBLASVBuffer); eGeom->setVertexStride(sizeof(RTVertex));
             eGeom->setIndexBuffer(_pEntityBLASIBuffer);  eGeom->setIndexType(MTL::IndexTypeUInt32);
-            eGeom->setTriangleCount((uint32_t)(entIdx.size() / 3));
+            eGeom->setTriangleCount(entityTris);
 
             auto* eDesc = MTL::PrimitiveAccelerationStructureDescriptor::alloc()->init();
             eDesc->setGeometryDescriptors(NS::Array::array((NS::Object*)eGeom));
+            eDesc->setUsage(MTL::AccelerationStructureUsageRefit);
             MTL::AccelerationStructureSizes eSizes = _pDevice->accelerationStructureSizes(eDesc);
-            _pEntityBLAS = _pDevice->newAccelerationStructure(eSizes.accelerationStructureSize);
-            auto* eScratch = _pDevice->newBuffer(eSizes.buildScratchBufferSize, MTL::ResourceStorageModePrivate);
+            if (!entCanRefit) {
+                _pEntityBLAS = _pDevice->newAccelerationStructure(eSizes.accelerationStructureSize);
+            }
+            auto* eScratch = _pDevice->newBuffer(
+                entCanRefit ? eSizes.refitScratchBufferSize : eSizes.buildScratchBufferSize,
+                MTL::ResourceStorageModePrivate);
 
             auto* eCmd = _pCommandQueue->commandBuffer();
-            eCmd->setLabel(NS::String::string("Entity BLAS Build (split)", NS::UTF8StringEncoding));
+            eCmd->setLabel(NS::String::string(entCanRefit ? "Entity BLAS Refit (split)" : "Entity BLAS Build (split)",
+                                              NS::UTF8StringEncoding));
             auto* eEnc = eCmd->accelerationStructureCommandEncoder();
-            eEnc->buildAccelerationStructure(_pEntityBLAS, eDesc, eScratch, 0);
+            if (entCanRefit) {
+                eEnc->refitAccelerationStructure(_pEntityBLAS, eDesc, _pEntityBLAS, eScratch, 0);
+            } else {
+                eEnc->buildAccelerationStructure(_pEntityBLAS, eDesc, eScratch, 0);
+            }
             eEnc->endEncoding();
-            eCmd->commit();
-            eCmd->waitUntilCompleted();
+            eCmd->commit(); // ordered before the IAS build by commit order
             eScratch->release(); eDesc->release(); eGeom->release();
+            _lastEntityTriCount = entityTris;
+        } else {
+            _lastEntityTriCount = 0;
         }
 
         // Populate offsets [0, worldTriCount] so the entity instance's
@@ -1409,8 +1479,8 @@ static void BuildRTXWorld() {
         if (_pEntityBLAS)       { _pEntityBLAS->release();       _pEntityBLAS = nullptr; }
         if (_pWorldBLASVBuffer) { _pWorldBLASVBuffer->release(); _pWorldBLASVBuffer = nullptr; }
         if (_pWorldBLASIBuffer) { _pWorldBLASIBuffer->release(); _pWorldBLASIBuffer = nullptr; }
-        if (_pEntityBLASVBuffer){ _pEntityBLASVBuffer->release();_pEntityBLASVBuffer = nullptr; }
-        if (_pEntityBLASIBuffer){ _pEntityBLASIBuffer->release();_pEntityBLASIBuffer = nullptr; }
+        _pEntityBLASVBuffer = nullptr; // ring-owned aliases — never released here
+        _pEntityBLASIBuffer = nullptr;
 
         uint32_t offsets[2] = { 0u, 0u };
         memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
@@ -1420,11 +1490,13 @@ static void BuildRTXWorld() {
         buildIAS(blasArray, &desc, 1);
     }
 
-    // [profile] r_gpuprofile phase split of BuildRTXWorld: it showed the cost is
-    // entirely the IAS build's waitUntilCompleted (~5-9ms, GPU-paced), not the
-    // geometry gather (~0.1ms) or buffer allocation (~0.3ms). Making the IAS
-    // async just relocates the stall (the wait paces CPU to GPU), so this stays
-    // as a measurement tool, not an optimization target.
+    // [profile] r_gpuprofile phase split of BuildRTXWorld. Historical note:
+    // the 'ias' phase used to read ~5-9ms — that was the IAS build's
+    // waitUntilCompleted draining the whole-scene unified BLAS rebuild
+    // committed just before it on the same queue. With the split path
+    // caching the world BLAS and the CPU wait replaced by the shared-event
+    // signal the RT dispatch waits on, all three phases are encode-only
+    // CPU cost (sub-millisecond); the GPU build runs concurrently.
     double _phT3 = Sys_FloatTime();
     {
         static double _accG = 0, _accB = 0, _accI = 0; static int _accN = 0;
@@ -2028,6 +2100,16 @@ static void BuildPipeline() {
             intersector<triangle_data, instancing> isect;
             isect.assume_geometry_type(geometry_type::triangle);
             isect.force_opacity(forced_opacity::opaque);
+
+            // Occlusion-only intersector for shadow/visibility rays: those
+            // read nothing but hit-vs-miss, so accept_any_intersection lets
+            // traversal stop at the FIRST hit instead of walking the BVH for
+            // the nearest one — same binary answer, cheaper traversal.
+            intersector<triangle_data, instancing> occl;
+            occl.assume_geometry_type(geometry_type::triangle);
+            occl.force_opacity(forced_opacity::opaque);
+            occl.accept_any_intersection(true);
+
             auto result = isect.intersect(r, scene);
 
             if (result.type != intersection_type::triangle) {
@@ -2054,20 +2136,23 @@ static void BuildPipeline() {
             uint primId = result.primitive_id;
             float dist = result.distance;
             float3 hitPos = r.origin + r.direction * dist;
-            float3 N = getFaceNormal(vertices, indices, primId);
+
+            // Per-instance rebase BEFORE any unified-buffer read. On the
+            // split path primitive_id is local to the hit instance's BLAS,
+            // so the rebased id must be used for indices/vertices (normals,
+            // UVs) as well as triTexInfos — rebasing only the metadata read
+            // textures entity hits with world-triangle UVs. On the unified
+            // path instance_id is 0 and offset 0, so this reduces to primId.
+            uint primIdGlobal = instanceOffsets[result.instance_id] + primId;
+            float3 N = getFaceNormal(vertices, indices, primIdGlobal);
             if (dot(N, r.direction) > 0.0) N = -N;
 
             // === Texture sampling ===
             float2 bary = result.triangle_barycentric_coord;
             float bw = 1.0 - bary.x - bary.y;
-            uint i0 = indices[primId*3], i1 = indices[primId*3+1], i2 = indices[primId*3+2];
+            uint i0 = indices[primIdGlobal*3], i1 = indices[primIdGlobal*3+1], i2 = indices[primIdGlobal*3+2];
             float2 texUV = getUV(vertices, i0) * bw + getUV(vertices, i1) * bary.x + getUV(vertices, i2) * bary.y;
 
-            // Apply per-instance metadata offset. instance_id is 0 for the
-            // default unified-BLAS path (so offset is 0 and primId is used
-            // directly), 0 or 1 for the split path where entity primitives
-            // get rebased past the world triangle count.
-            uint primIdGlobal = instanceOffsets[result.instance_id] + primId;
             TriTexInfo tti = triTexInfos[primIdGlobal];
             float3 baseColor;
             
@@ -2119,7 +2204,7 @@ static void BuildPipeline() {
                     if (rtti.atlas_w >= 0.0 && rtti.tex_w >= 1.0) {
                         float2 rBary = reflHit.triangle_barycentric_coord;
                         float rBw = 1.0 - rBary.x - rBary.y;
-                        uint ri0 = indices[rPrim*3], ri1 = indices[rPrim*3+1], ri2 = indices[rPrim*3+2];
+                        uint ri0 = indices[rPrimGlobal*3], ri1 = indices[rPrimGlobal*3+1], ri2 = indices[rPrimGlobal*3+2];
                         float2 rUV = getUV(vertices, ri0)*rBw + getUV(vertices, ri1)*rBary.x + getUV(vertices, ri2)*rBary.y;
                         float rtw = rtti.tex_w, rth = rtti.tex_h;
                         float rsu = rUV.x - floor(rUV.x / rtw) * rtw;
@@ -2168,7 +2253,7 @@ static void BuildPipeline() {
                             if (rfti.atlas_w >= 0.0 && rfti.tex_w >= 1.0) {
                                 float2 rfBary = refractHit.triangle_barycentric_coord;
                                 float rfBw = 1.0 - rfBary.x - rfBary.y;
-                                uint ri0 = indices[rfPrim*3], ri1 = indices[rfPrim*3+1], ri2 = indices[rfPrim*3+2];
+                                uint ri0 = indices[rfPrimGlobal*3], ri1 = indices[rfPrimGlobal*3+1], ri2 = indices[rfPrimGlobal*3+2];
                                 float2 rfUV = getUV(vertices, ri0)*rfBw + getUV(vertices, ri1)*rfBary.x + getUV(vertices, ri2)*rfBary.y;
                                 float rftw = rfti.tex_w, rfth = rfti.tex_h;
                                 float rsu = rfUV.x - floor(rfUV.x / rftw) * rftw;
@@ -2282,7 +2367,7 @@ static void BuildPipeline() {
                 shadowRay.direction    = chosenDir;
                 shadowRay.min_distance = shadowBias;
                 shadowRay.max_distance = 2000.0;
-                float visibility = (isect.intersect(shadowRay, scene).type == intersection_type::triangle) ? 0.1 : 1.0;
+                float visibility = (occl.intersect(shadowRay, scene).type == intersection_type::triangle) ? 0.1 : 1.0;
                 // Scale back up by averaged reservoir weight — the
                 // classic RIS estimator returns target(chosen) × sumW /
                 // (candidates × target(chosen)) = sumW / candidates,
@@ -2353,10 +2438,10 @@ static void BuildPipeline() {
                 auto bounceResult = isect.intersect(bounceRay, scene);
                 if (bounceResult.type == intersection_type::triangle) {
                     uint bPrim = bounceResult.primitive_id;
-                    float3 bN = getFaceNormal(vertices, indices, bPrim);
+                    uint bPrimGlobal = instanceOffsets[bounceResult.instance_id] + bPrim;
+                    float3 bN = getFaceNormal(vertices, indices, bPrimGlobal);
                     float bLight = max(dot(bN, keyDir), 0.0) * 0.5 + 0.2;
                     // Sample bounce surface color
-                    uint bPrimGlobal = instanceOffsets[bounceResult.instance_id] + bPrim;
                     TriTexInfo btti = triTexInfos[bPrimGlobal];
                     float3 bColor;
                     if (btti.atlas_w < 0.0 || btti.tex_w < 1.0) {
@@ -2364,7 +2449,7 @@ static void BuildPipeline() {
                     } else {
                         float2 bBary = bounceResult.triangle_barycentric_coord;
                         float bBw = 1.0 - bBary.x - bBary.y;
-                        uint bi0 = indices[bPrim*3], bi1 = indices[bPrim*3+1], bi2 = indices[bPrim*3+2];
+                        uint bi0 = indices[bPrimGlobal*3], bi1 = indices[bPrimGlobal*3+1], bi2 = indices[bPrimGlobal*3+2];
                         float2 bUV = getUV(vertices, bi0)*bBw + getUV(vertices, bi1)*bBary.x + getUV(vertices, bi2)*bBary.y;
                         float btw = btti.tex_w, bth = btti.tex_h;
                         float bsu = bUV.x - floor(bUV.x / btw) * btw;
@@ -2401,7 +2486,7 @@ static void BuildPipeline() {
                 dlShadow.direction = lightDir;
                 dlShadow.min_distance = 0.1;
                 dlShadow.max_distance = lightDist - 1.0;
-                float dlShadowTerm = (isect.intersect(dlShadow, scene).type == intersection_type::triangle) ? 0.0 : 1.0;
+                float dlShadowTerm = (occl.intersect(dlShadow, scene).type == intersection_type::triangle) ? 0.0 : 1.0;
                 
                 lighting += float3(1.0, 0.8, 0.5) * nDotL * atten * dlShadowTerm * 2.5;
             }
@@ -2505,7 +2590,7 @@ static void BuildPipeline() {
                     srr.direction    = lDir;
                     srr.min_distance = shadowBias;
                     srr.max_distance = dist2 - 0.5;
-                    bool visible = (isect.intersect(srr, scene).type != intersection_type::triangle);
+                    bool visible = (occl.intersect(srr, scene).type != intersection_type::triangle);
                     if (visible) {
                         // Tint by the chosen triangle's atlas color (world-BLAS
                         // offset 0, so the emissive slot maps straight into
@@ -3128,13 +3213,15 @@ kernel void svgfVariance(
     static cvar_t vid_fullscreen = {(char*)"vid_fullscreen", (char*)"0", 1};
     Cvar_RegisterVariable(&vid_fullscreen);
 
-    // r_rt_split_blas — opt-in split world/entity BLAS path. When off (the
-    // default), BuildRTXWorld builds one unified BLAS and wraps it in a
-    // 1-instance IAS. When on, the world BLAS caches per map and the
-    // entity BLAS rebuilds per frame; both are wrapped in a 2-instance
-    // IAS with offsets [0, worldTriCount]. The shader's instanceOffsets
-    // buffer abstracts over the two paths so the same shader runs either.
-    static cvar_t r_rt_split_blas = {(char*)"r_rt_split_blas", (char*)"0", 1};
+    // r_rt_split_blas — split world/entity BLAS path, ON by default: the
+    // world BLAS caches per map and only the (small) entity BLAS rebuilds
+    // per frame, wrapped in a 2-instance IAS with offsets
+    // [0, worldTriCount]. This removed the per-frame whole-scene BLAS
+    // rebuild that dominated frame time (~6.5ms on e1m1). Set to 0 for
+    // the legacy unified path (one whole-scene BLAS, refit when topology
+    // is stable). The shader's instanceOffsets buffer abstracts over the
+    // two paths so the same shader runs either.
+    static cvar_t r_rt_split_blas = {(char*)"r_rt_split_blas", (char*)"1", 1};
     Cvar_RegisterVariable(&r_rt_split_blas);
 
     // r_restir — opt-in ReSTIR DI over the per-map emissive-triangle
@@ -3420,8 +3507,11 @@ static void EncodeParticlePass(MTL::CommandBuffer* pCmd, int rtW, int rtH) {
     int count = mq_part_count;
     if (count > MQ_MAX_PARTICLES) count = MQ_MAX_PARTICLES;
 
-    // Per-frame vertex buffer (mirror the newBuffer pattern used for RT
-    // geometry). Pack org+colorIndex into the layout the vertex shader reads.
+    // Pack org+colorIndex into the layout the vertex shader reads, then
+    // upload through a triple-buffered ring (see MQUploadRing) — this pass
+    // runs once per frame, so its own slot counter rotates at the same
+    // cadence as the RT rings and a slot is never rewritten while the
+    // GPU still reads it.
     static std::vector<MQParticleVertex> verts;
     verts.clear();
     verts.reserve(count);
@@ -3433,9 +3523,11 @@ static void EncodeParticlePass(MTL::CommandBuffer* pCmd, int rtW, int rtH) {
         v.colorIndex = (uint32_t)mq_part_color[i];
         verts.push_back(v);
     }
-    auto* vbuf = _pDevice->newBuffer(verts.data(),
-                                     verts.size() * sizeof(MQParticleVertex),
-                                     MTL::ResourceStorageModeShared);
+    static MQUploadRing _partRing;
+    static int _partSlot = 0;
+    _partSlot = (_partSlot + 1) % MaxFramesInFlight;
+    auto* vbuf = _partRing.write(_partSlot, verts.data(),
+                                 verts.size() * sizeof(MQParticleVertex));
 
     // Camera uniforms — identical source values to the RT dispatch upload.
     extern refdef_t r_refdef; extern vec3_t vpn, vright, vup;
@@ -3461,11 +3553,6 @@ static void EncodeParticlePass(MTL::CommandBuffer* pCmd, int rtW, int rtH) {
     pEnc->drawPrimitives(MTL::PrimitiveTypePoint, (NS::UInteger)0, (NS::UInteger)count);
     pEnc->endEncoding();
     pRpd->release();
-
-    // The buffer is consumed by this command buffer; autorelease it so it lives
-    // until the GPU finishes (the per-frame autorelease pool drains after the
-    // dispatch_apply completes and the command buffers have committed).
-    vbuf->autorelease();
 }
 
 // =====================================================================
@@ -3718,22 +3805,20 @@ static void EncodeSpritePass(MTL::CommandBuffer* pCmd, int rtW, int rtH) {
             verts[c].corner[2] = s->corner[c][2];
         }
         // Strip order 0,1,3,2: triangle (0,1,3) then (1,3,2) — covers the quad.
+        // The index strip is constant, so it lives in a one-time buffer;
+        // the four corners ride inline via setVertexBytes (no per-sprite
+        // newBuffer — this loop used to allocate two buffers per sprite
+        // per frame).
         static const uint16_t kStripIdx[4] = { 0, 1, 3, 2 };
+        static MTL::Buffer* sStripIBuf = _pDevice->newBuffer(
+            kStripIdx, sizeof(kStripIdx), MTL::ResourceStorageModeShared);
 
-        auto* vbuf = _pDevice->newBuffer(verts, sizeof(verts),
-                                         MTL::ResourceStorageModeShared);
-        auto* ibuf = _pDevice->newBuffer(kStripIdx, sizeof(kStripIdx),
-                                         MTL::ResourceStorageModeShared);
-
-        pEnc->setVertexBuffer(vbuf, 0, 0);
+        pEnc->setVertexBytes(verts, sizeof(verts), 0);
         pEnc->setFragmentTexture(tex, 0);
         pEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangleStrip,
                                     (NS::UInteger)4,
                                     MTL::IndexTypeUInt16,
-                                    ibuf, (NS::UInteger)0);
-
-        vbuf->autorelease();
-        ibuf->autorelease();
+                                    sStripIBuf, (NS::UInteger)0);
     }
 
     pEnc->endEncoding();
@@ -3776,6 +3861,9 @@ extern "C" void VID_Update(vrect_t *rects) {
     auto* pCurrentIdxTex = _pIndexTextures[_currentFrame];
     auto* pDrawable = (CA::MetalDrawable*)Sys_GetNextDrawable(_pMetalLayer);
     if (!pDrawable) { dispatch_semaphore_signal(_frameSemaphore); pPool->release(); return; }
+    // nextDrawable is where presentation pacing bites (it blocks until the
+    // display pipeline frees a drawable), so time it apart from encode.
+    double _profTD = _prof ? Sys_FloatTime() : 0.0;
     
     auto* pCmdCompute = _pCommandQueue->commandBuffer();
     auto* pCmdRender = _pCommandQueue->commandBuffer();
@@ -3992,7 +4080,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 }
 
                 if (MQ_GetSettings()->neural_denoise && _pRTOutputTexture && _pDenoiseScratch) {
-                    int denoiseResult = MQ_CoreML_Denoise((void*)_pRTOutputTexture, (void*)_pDenoiseScratch, _pRTOutputTexture->width(), _pRTOutputTexture->height());
+                    int denoiseResult = MQ_CoreML_Denoise((void*)pCmdCompute, (void*)_pRTOutputTexture, (void*)_pDenoiseScratch, _pRTOutputTexture->width(), _pRTOutputTexture->height());
                     if (denoiseResult == 0) {
                         auto* pBlit = pCmdCompute->blitCommandEncoder();
                         pBlit->copyFromTexture(_pDenoiseScratch, _pRTOutputTexture);
@@ -4093,7 +4181,8 @@ extern "C" void VID_Update(vrect_t *rects) {
                 sel_registerName("encodeSignalEvent:value:"), (id)_glitchSyncEvent, _glitchSyncValue);
 
             pCmdCompute->addCompletedHandler([](MTL::CommandBuffer* pCmd) {
-                _gpuComputeMs = (pCmd->GPUEndTime() - pCmd->GPUStartTime()) * 1000.0;
+                _gpuComputeUs.fetch_add((uint64_t)((pCmd->GPUEndTime() - pCmd->GPUStartTime()) * 1e6), std::memory_order_relaxed);
+                _gpuComputeN.fetch_add(1, std::memory_order_relaxed);
             });
             pCmdCompute->commit();
             pPool1->release();
@@ -4281,7 +4370,8 @@ extern "C" void VID_Update(vrect_t *rects) {
 
             pCmdRender->presentDrawable(pDrawable);
             pCmdRender->addCompletedHandler([](MTL::CommandBuffer* pCmd) {
-                _gpuRenderMs = (pCmd->GPUEndTime() - pCmd->GPUStartTime()) * 1000.0;
+                _gpuRenderUs.fetch_add((uint64_t)((pCmd->GPUEndTime() - pCmd->GPUStartTime()) * 1e6), std::memory_order_relaxed);
+                _gpuRenderN.fetch_add(1, std::memory_order_relaxed);
                 dispatch_semaphore_signal(_frameSemaphore);
             });
             pCmdRender->commit();
@@ -4291,13 +4381,17 @@ extern "C" void VID_Update(vrect_t *rects) {
 
     if (_prof) {
         double _profT2 = Sys_FloatTime();
-        static int _pf = 0; static double _aWait = 0, _aEnc = 0;
+        static int _pf = 0; static double _aWait = 0, _aDraw = 0, _aEnc = 0;
         _aWait += (_profT1 - _profT0) * 1000.0;   // CPU blocked on _frameSemaphore (GPU-bound signal)
-        _aEnc  += (_profT2 - _profT1) * 1000.0;   // CPU encode + submit (parallel 2-pass)
+        _aDraw += (_profTD - _profT1) * 1000.0;   // CPU blocked in nextDrawable (presentation pacing)
+        _aEnc  += (_profT2 - _profTD) * 1000.0;   // CPU encode + submit (parallel 2-pass)
         if (++_pf >= 60) {
-            Con_Printf("gpuprofile (avg/60): sem_wait %.2f  cpu_encode %.2f  gpu_compute %.2f  gpu_render %.2f (ms)\n",
-                       _aWait / 60.0, _aEnc / 60.0, _gpuComputeMs, _gpuRenderMs);
-            _pf = 0; _aWait = 0; _aEnc = 0;
+            uint32_t cn = _gpuComputeN.exchange(0); uint64_t cu = _gpuComputeUs.exchange(0);
+            uint32_t rn = _gpuRenderN.exchange(0);  uint64_t ru = _gpuRenderUs.exchange(0);
+            Con_Printf("gpuprofile (avg/60): sem_wait %.2f  drawable %.2f  cpu_encode %.2f  gpu_compute %.2f  gpu_render %.2f (ms)\n",
+                       _aWait / 60.0, _aDraw / 60.0, _aEnc / 60.0,
+                       cn ? (cu / 1000.0 / cn) : 0.0, rn ? (ru / 1000.0 / rn) : 0.0);
+            _pf = 0; _aWait = 0; _aDraw = 0; _aEnc = 0;
         }
     }
 

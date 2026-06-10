@@ -38,6 +38,26 @@ streams must diff empty: parallelism must not change observable results
 ([PIVOT.md](../PIVOT.md)). On divergence, rerun with `+sv_statehash 2` for the
 per-entity `EDUMP` that pinpoints the first diverging edict.
 
+## bench-timedemo — repeatable fps measurement
+
+```sh
+./tests/bench_timedemo.sh                 # 3 runs each of demo1/2/3
+./tests/bench_timedemo.sh 5 demo1         # 5 runs of demo1
+MQ_BENCH_ARGS="+r_rt_split_blas 0" ./tests/bench_timedemo.sh   # A/B a cvar
+```
+
+Runs each demo N times through `timedemo` with `-timedemoexit` (the engine
+quits when the result line prints, so sweeps run unattended) and reports
+per-demo mean/min/max/stdev. **Fullscreen is forced** — windowed presents
+go through the WindowServer compositor, which paces `nextDrawable` to the
+panel's adaptive refresh (~100 Hz), so windowed timedemos read ~99 fps
+regardless of engine cost. Compare means against the run-to-run spread;
+GPU power states make single runs noisy. Per-run fps values land in
+`/tmp/mq_bench_timedemo/<demo>.txt` for diffing across builds.
+
+For the in-engine breakdown, run with `+r_gpuprofile 1` (BuildRTX phase
+split + semaphore/drawable/encode/GPU times) or `+host_speeds 1`.
+
 ## Rust differential harness
 
 The C→Rust port (see [`../PLAN.md`](../PLAN.md)) carries the project's largest test

@@ -1,0 +1,7 @@
+# Tune codegen for the build machine. rustc's aarch64-apple-darwin default is
+# apple-m1; target-cpu=native picks up the actual core (scheduling + newer ISA
+# extensions). Scalar float semantics are unchanged (no fast-math), so the
+# verify_sim.sh byte-exact gate is unaffected — it still runs after every
+# flag change as proof.
+[build]
+rustflags = ["-C", "target-cpu=native"]

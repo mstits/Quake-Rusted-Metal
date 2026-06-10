@@ -44,6 +44,9 @@ extern "C" {
     // engine services
     fn NET_GetMessage(sock: *mut c_void) -> c_int;
     fn CL_Disconnect();
+    fn COM_CheckParm(parm: *const c_char) -> c_int;
+    fn Host_ShutdownServer(crash: c_int);
+    fn Sys_Quit();
     fn COM_FOpenFile(filename: *const c_char, file: *mut *mut FILE) -> c_int;
     fn COM_DefaultExtension(path: *mut c_char, extension: *const c_char);
     fn Cmd_Argc() -> c_int;
@@ -312,6 +315,15 @@ pub unsafe extern "C" fn CL_FinishTimeDemo() {
         time as f64,
         (frames as f32 / time) as f64,
     );
+
+    // -timedemoexit: scripted benchmark mode (tests/bench_timedemo.sh). Quit
+    // directly — Host_Quit_f would pop the confirm menu in-game and the
+    // harness would hang on it.
+    if COM_CheckParm(c"-timedemoexit".as_ptr()) != 0 {
+        CL_Disconnect();
+        Host_ShutdownServer(0);
+        Sys_Quit();
+    }
 }
 
 #[no_mangle]

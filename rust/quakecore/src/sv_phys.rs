@@ -1012,6 +1012,11 @@ unsafe fn run_parallel_set(n: c_int, base: usize, stride: usize, maxcl: c_int, s
 // touched on the main thread (the parallel pass merely reads the resulting mask).
 static mut ISLAND_DESCS: Vec<crate::sim_islands::EntDesc> = Vec::new();
 static mut ISLAND_SCRATCH: Option<crate::sim_islands::ClassifyScratch> = None;
+// Snapshot buffers for the sv_parallel >= 2 self-check — two full edict-arena
+// copies per frame in that mode, so reuse the backing storage instead of
+// allocating ~2×1MB fresh each frame. Main-thread only, like the above.
+static mut CHECK_SNAP: Vec<u8> = Vec::new();
+static mut CHECK_PAR: Vec<u8> = Vec::new();
 
 /// Hybrid SV_Physics: parallel-safe entities across the pool, everyone else
 /// serial in index order. Byte-identical to the serial loop by construction.
@@ -1044,9 +1049,13 @@ unsafe fn sv_physics_parallel(n: c_int) {
         Con_DPrintf(c"sv_parallel: %i/%i entities parallel-safe\n".as_ptr(), nsafe, n);
         // run the parallel set both ways from the same start state and compare
         let bytes = (n * pr_edict_size) as usize;
-        let snap = core::slice::from_raw_parts(sv.edicts as *const u8, bytes).to_vec();
+        let snap = &mut *core::ptr::addr_of_mut!(CHECK_SNAP);
+        snap.clear();
+        snap.extend_from_slice(core::slice::from_raw_parts(sv.edicts as *const u8, bytes));
         run_parallel_set(n, base, stride, maxcl, safe);
-        let par_result = core::slice::from_raw_parts(sv.edicts as *const u8, bytes).to_vec();
+        let par_result = &mut *core::ptr::addr_of_mut!(CHECK_PAR);
+        par_result.clear();
+        par_result.extend_from_slice(core::slice::from_raw_parts(sv.edicts as *const u8, bytes));
         core::ptr::copy_nonoverlapping(snap.as_ptr(), sv.edicts as *mut u8, bytes);
         // the probe run queued its own debris requests; the serial rerun
         // below re-queues the same impacts — drop the probe's copies

@@ -26,7 +26,7 @@ flowchart TB
 
     subgraph RT[Metal RT path]
         BuildWorld[BuildRTXWorld] --> Atlas[Texture atlas + meshlets]
-        BuildWorld --> IAS[Instance AS over unified/split BLAS]
+        BuildWorld --> IAS[Instance AS over split BLAS - world cached per map]
         BuildWorld --> EmissiveList[Emissive triangle list for ReSTIR]
         IAS --> RTKernel[raytraceMain compute kernel]
         EmissiveList --> RTKernel
@@ -173,67 +173,111 @@ target the same shader:
 
 ```mermaid
 flowchart LR
-    subgraph Default[Unified BLAS path — default]
-        UGeom[World + entity tris] --> UBLAS[Unified BLAS]
-        UBLAS --> UIAS[1-instance IAS]
-        UOff["offsets = 0"] --> UIAS
-    end
-
-    subgraph Split["Split BLAS path — r_rt_split_blas 1"]
+    subgraph Split["Split BLAS path — default"]
         WGeom[World-only tris] --> WBLAS[World BLAS - cached per map]
-        EGeom[Entity-only tris] --> EBLAS[Entity BLAS - rebuilt per frame]
+        EGeom[Entity-only tris] --> EBLAS[Entity BLAS - refit per frame]
         WBLAS --> SIAS[2-instance IAS]
         EBLAS --> SIAS
         SOff["offsets = 0 and worldTriCount"] --> SIAS
     end
 
-    UIAS --> Shader[raytraceMain]
-    SIAS --> Shader
+    subgraph Unified[Unified BLAS path — r_rt_split_blas 0]
+        UGeom[World + entity tris] --> UBLAS[Unified BLAS]
+        UBLAS --> UIAS[1-instance IAS]
+        UOff["offsets = 0"] --> UIAS
+    end
 
-    UOff -.-> Shader
+    SIAS --> Shader[raytraceMain]
+    UIAS --> Shader
+
     SOff -.-> Shader
+    UOff -.-> Shader
 
-    Shader -->|"triTexInfos[offset + primId]"| Metadata[TriTexInfo lookup]
+    Shader -->|"indices/vertices/triTexInfos[offset + primId]"| Metadata[Unified-buffer reads]
 ```
+
+The split path is the default: the world BLAS builds once per map, so the
+per-frame GPU build work is only the (small) entity BLAS plus a 2-instance
+IAS. Before the flip, the unified path rebuilt the whole scene's BLAS every
+frame and the IAS build's `waitUntilCompleted` drained it on the CPU —
+an `r_gpuprofile` phase split read ~6.5-6.9 ms/frame on e1m1; the same
+phase now reads ~0.3 ms. No CPU waits remain anywhere in the build path:
+the IAS command buffer signals a `MTLSharedEvent` that the RT dispatch
+GPU-waits on, and BLAS→IAS ordering rides same-queue commit order plus
+hazard tracking.
 
 ### Why the indirection
 
 Naively splitting world and entity into separate BLASes breaks the
 1:1 mapping between `result.primitive_id` and
-the global `triTexInfos[]` buffer — each BLAS reports primitive IDs local
+the global unified buffers — each BLAS reports primitive IDs local
 to itself, so without a per-instance base offset you read the wrong
-metadata for any instance after the first.
+data for any instance after the first.
 
 The fix: a 2-entry `uint` buffer (or 1-entry for the unified case) bound
-at argument-buffer slot 4. For every `triTexInfos[]` access (main hit,
-reflection hit, refraction hit, GI bounce hit) the shader does:
+at argument-buffer slot 4. For EVERY unified-buffer access — `indices[]`/
+`vertices[]` (face normals, UVs) and `triTexInfos[]`, at every hit site
+(main hit, reflection hit, refraction hit, GI bounce hit) — the shader does:
 
 ```metal
 uint globalPrim = instanceOffsets[result.instance_id] + result.primitive_id;
-TriTexInfo tti = triTexInfos[globalPrim];
+uint i0 = indices[globalPrim*3];          // normals + UVs: rebased too
+TriTexInfo tti = triTexInfos[globalPrim]; // metadata: rebased
 ```
 
+Rebasing only the metadata read is the trap that originally kept the split
+path disabled: entity hits then fetch world-triangle UVs and every entity
+renders with the wrong texture. If the unified vertex/index buffers are
+re-uploaded each frame in the same world-then-entities order used to
+compute `offsets`, the rebased reads are correct in both modes.
+
 The unified-BLAS path wraps the single BLAS in a 1-instance IAS with
-`offset = [0]`, so `instance_id` is always 0 and the expression reduces
+`offset = [0]`, so `instance_id` is always 0 and every expression reduces
 to `primId` — bit-identical behavior to the pre-IAS direct-BLAS case,
 at the cost of one extra BVH traversal level the hardware handles natively.
 
 ### BLAS refit
 
-On stable-topology frames (same triangle count as the prior frame) the
-build path calls `refitAccelerationStructure` instead of a full rebuild,
-which is 3-5× faster on Apple Silicon. Topology-change frames (map load,
-entity count change) fall back to full rebuild.
+On stable-topology frames (same triangle count as the prior frame) both
+build paths call `refitAccelerationStructure` instead of a full rebuild,
+which is 3-5× faster on Apple Silicon: the unified path refits the
+whole-scene BLAS, the split path refits the entity BLAS (monsters
+animating, projectiles moving — vertex data changes, topology doesn't).
+Topology-change frames (map load, entity entering/leaving the PVS) fall
+back to full rebuild, anchored on BLAS existence so map changes and mode
+switches can never refit a stale structure.
 
-### Intersector tag
+### Per-frame upload rings
 
-The shader declares
+All per-frame CPU→GPU buffers (unified vertex/index, TriTexInfo, dynamic
+lights, IAS instance descriptors, entity BLAS vertex/index, particle
+vertices) go through `MQUploadRing`: grow-only buffers triple-buffered to
+`MaxFramesInFlight`. The ring exists because `contents()` writes are not
+hazard-tracked — with 3 frames in flight, a single reused buffer gets
+rewritten while a prior frame's BLAS build or RT dispatch still reads it.
+A slot is only rewritten three frames later, after its frame's GPU work
+retired. (An earlier single-buffer reuse attempt shipped exactly that race
+and was reverted for visual corruption; the rings are the correct form.)
+Sprite quads bypass buffers entirely via `setVertexBytes` + a one-time
+static index strip.
+
+### Intersector tags
+
+The shader declares two intersectors:
 ```metal
-intersector<triangle_data, instancing> isect;
+intersector<triangle_data, instancing> isect;  // nearest hit
+intersector<triangle_data, instancing> occl;   // occlusion only
+occl.accept_any_intersection(true);
 ```
 The `instancing` tag is required — without it `result.instance_id` is
 undefined for IAS hits, which is how the world first rendered black during
 the IAS rollout. Caught via that exact symptom.
+
+`occl` serves the three binary-visibility rays (key-light shadow,
+dynamic-light shadow, ReSTIR visibility): they read nothing but
+hit-vs-miss, so `accept_any_intersection` lets traversal stop at the
+first intersection instead of walking the BVH for the nearest one —
+identical output, cheaper traversal.
 
 ---
 
@@ -381,6 +425,13 @@ boundaries, producing a visible "wrapped in plastic" look.
 `MLComputeUnitsAll` (ANE preferred). When present the upscaler path
 calls `predictionFromFeatures:` against a baked 240×320 input shape,
 routing pixels through `MLMultiArray` ↔ planar CHW float buffers.
+
+The per-frame `MQ_CoreML_Denoise` (the `MQ_MPS_DENOISE=1` Gaussian
+pre-pass) encodes into the caller's in-flight compute command buffer, so
+it is ordered by the buffer itself with no commit and no CPU wait. It
+originally ran on a private queue and had to `waitUntilCompleted` to
+order against the caller's stream — a full GPU round-trip stall in the
+middle of frame encode.
 
 Mismatched input sizes fall through to the MPSGraph path: bilinear 4× →
 depthwise 3×3 unsharp conv → clamp, whose weights are identical to the
@@ -738,6 +789,30 @@ surface — **27 differential parity suites** under `rust/difftest` that bit-com
 each ported module against a frozen copy of its original C (`cd rust && cargo test
 --release`). See the **Rust core migration** section above.
 
+### Performance measurement
+
+`tests/bench_timedemo.sh` runs unattended timedemo sweeps (per-demo
+mean/min/max/stdev over N runs), built on the `-timedemoexit` engine flag
+(quit as soon as the result line prints). It forces `+vid_fullscreen 1`,
+and that is load-bearing: **windowed presents go through the WindowServer
+compositor, which holds drawables to the panel's adaptive refresh cadence
+(~100 Hz)** — `nextDrawable` then paces the whole engine and every windowed
+run reads ~99 fps regardless of what the engine costs. A `sample` of a
+windowed timedemo showed 92% of main-thread time blocked there. Fullscreen
+presents directly and the numbers track engine throughput.
+
+```sh
+./tests/bench_timedemo.sh                # 3 runs each of demo1/2/3
+MQ_BENCH_ARGS="+r_rt_split_blas 0" \
+  ./tests/bench_timedemo.sh 5 demo1     # A/B a cvar against the default
+```
+
+In-engine profiling: `host_speeds 1` (frame tot/server/gfx/snd + the
+per-60-frame `scr(avg/60)` present split), `r_gpuprofile 1` (BuildRTX
+phase split + a `gpuprofile` line separating semaphore wait, `nextDrawable`
+wait, CPU encode, and true GPU execution time of the compute and render
+command buffers, averaged over 60 frames).
+
 ---
 
 ## 13. Cvar reference
@@ -749,7 +824,8 @@ New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
 | `vid_rtx`              | 1       | `vid_metal.cpp`                | Toggle path-tracing world                                     |
 | `r_svgf`               | 0       | `vid_metal.cpp`                | 0 off, 1 reprojection, 2 full variance-guided                 |
 | `r_frameinterp`        | 0       | `vid_metal.cpp`                | MetalFX Frame Interpolation                                   |
-| `r_rt_split_blas`      | 0       | `vid_metal.cpp`                | Split world + entity BLAS with instance offsets               |
+| `r_rt_split_blas`      | 1       | `vid_metal.cpp`                | Split world + entity BLAS with instance offsets (0 = legacy whole-scene BLAS) |
+| `r_gpuprofile`         | 0       | `vid_metal.cpp`                | 60-frame avg: BuildRTX phases + sem/drawable/encode/GPU split |
 | `r_restir`             | 0       | `vid_metal.cpp`                | ReSTIR DI over emissive world triangles                       |
 | `vid_vsync`            | 0       | `vid_metal.cpp`                | `CAMetalLayer.displaySyncEnabled`                             |
 | `vid_fullscreen`       | 0       | `vid_metal.cpp`                | `-[NSWindow toggleFullScreen:]`                               |
