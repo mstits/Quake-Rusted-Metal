@@ -1,4 +1,4 @@
-# Metal Quake
+# Quake: Rused Metal
 
 ### A port of Quake to native Apple technologies.
 
