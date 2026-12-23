@@ -203,6 +203,7 @@ extern "C" {
     fn sprintf(buf: *mut c_char, fmt: *const c_char, ...) -> c_int;
     fn strcat(d: *mut c_char, s: *const c_char) -> *mut c_char;
     fn strcpy(d: *mut c_char, s: *const c_char) -> *mut c_char;
+    fn Q_strncpy(dst: *mut c_char, src: *const c_char, count: c_int);
     fn strncpy(d: *mut c_char, s: *const c_char, n: usize) -> *mut c_char;
     fn strcmp(a: *const c_char, b: *const c_char) -> c_int;
     fn strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char;
@@ -406,7 +407,10 @@ pub unsafe extern "C" fn Host_Map_f() {
 
     svs.serverflags = 0; // haven't completed an episode yet
     let mut name: [c_char; MAX_QPATH] = [0; MAX_QPATH];
-    strcpy(name.as_mut_ptr(), Cmd_Argv(1));
+    // D-CMD-1 (audit fix): C strcpy'd the argument (<= 2047 bytes; remote via
+    // svc_stufftext) into name[MAX_QPATH=64]. Q_strncpy writes <= 64 bytes.
+    // See DEVIATIONS.md.
+    Q_strncpy(name.as_mut_ptr(), Cmd_Argv(1), 63);
     SV_SpawnServer(name.as_ptr());
     if sv.active == 0 {
         return;
@@ -438,7 +442,8 @@ pub unsafe extern "C" fn Host_Changelevel_f() {
     }
     SV_SaveSpawnparms();
     let mut level: [c_char; MAX_QPATH] = [0; MAX_QPATH];
-    strcpy(level.as_mut_ptr(), Cmd_Argv(1));
+    // D-CMD-1 (audit fix): clamped copy as in Host_Map_f. See DEVIATIONS.md.
+    Q_strncpy(level.as_mut_ptr(), Cmd_Argv(1), 63);
     SV_SpawnServer(level.as_ptr());
 }
 
@@ -470,7 +475,11 @@ pub unsafe extern "C" fn Host_Connect_f() {
         CL_StopPlayback();
         CL_Disconnect();
     }
-    strcpy(name.as_mut_ptr(), Cmd_Argv(1));
+    // D-CMD-1 (audit fix): C strcpy'd the argument (<= 2047 bytes; reachable
+    // remotely via svc_stufftext -> SRC_COMMAND) into name[MAX_QPATH=64] —
+    // ~940B of stack smash on `connect <~1000B>`. Q_strncpy writes <= 64
+    // bytes. See DEVIATIONS.md.
+    Q_strncpy(name.as_mut_ptr(), Cmd_Argv(1), 63);
     CL_EstablishConnection(name.as_ptr());
     Host_Reconnect_f();
 }

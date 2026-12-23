@@ -10,8 +10,12 @@ char *va(char *format, ...) {
   va_list argptr;
   static char string[1024];
 
+  // D-SHIM-1: vsprintf overflows this 1024-byte static for long formatted
+  // input (e.g. va("map %s") with a >1020-byte name corrupts adjacent
+  // statics). vsnprintf truncates instead — identical output for every
+  // input that fits, which is all legitimate input.
   va_start(argptr, format);
-  vsprintf(string, format, argptr);
+  vsnprintf(string, sizeof(string), format, argptr);
   va_end(argptr);
 
   return string;

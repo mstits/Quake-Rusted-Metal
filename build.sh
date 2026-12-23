@@ -215,15 +215,16 @@ METAL_AIR_FILES=()
 for f in "${METAL_SOURCES[@]}"; do
     air="build_obj/$(basename ${f%.metal}.air)"
     xcrun metal -c -target air64-apple-macos14.0 "$f" -o "$air" 2>&1 || {
-        echo "Warning: Metal shader $f failed to compile — skipping"
-        continue
+        echo "ERROR: Metal shader $f failed to compile — the game would ship without RT/Mesh shaders"
+        exit 1
     }
     METAL_AIR_FILES+=("$air")
 done
 
 if [ ${#METAL_AIR_FILES[@]} -gt 0 ]; then
     xcrun metallib "${METAL_AIR_FILES[@]}" -o quake_rt.metallib 2>&1 || {
-        echo "Warning: metallib link failed — RT/Mesh shaders unavailable"
+        echo "ERROR: metallib link failed — the game would ship without RT/Mesh shaders"
+        exit 1
     }
     echo "Metal shaders compiled: quake_rt.metallib"
 fi
@@ -313,6 +314,10 @@ if [ ${#SWIFT_SOURCES[@]} -gt 0 ]; then
             "${SWIFT_SOURCES[@]}" \
             -o "$SWIFT_OBJ" 2>&1 || {
             echo "Warning: Swift compilation failed — launcher will not be available"
+            if [ -n "$STRICT_BUILD" ]; then
+                echo "ERROR: STRICT_BUILD is set — Swift failure is fatal"
+                exit 1
+            fi
             SWIFT_OBJ=""
         }
         COMPILED=$((COMPILED + 1))

@@ -25,6 +25,10 @@ extern "C" {
     static mut pr_depth: i32;
     static mut localstack_used: i32;
     static mut sv: server_t;
+    // D-HARNESS-1: the C reference's real PR_GetString reads these
+    static mut pr_strings: *mut std::ffi::c_char;
+    static mut pr_stringssize: i32;
+    static mut pr_newstrings: *mut std::ffi::c_char;
 }
 
 const OP_DONE: u16 = 0;
@@ -367,4 +371,113 @@ fn interpreter_scalar_parity() {
         }
     }
     eprintln!("interpreter_scalar_parity: 30000 random programs bit-exact");
+}
+
+/// D-HARNESS-1: string-op parity. PR_GetString used to be stubbed to "" in
+/// the C reference, which made EQ_S/NE_S vacuous (every string compared
+/// equal). The stub now implements the frozen C resolution over a real
+/// string table that this test installs, so EQ_S/NE_S/NOT_S compare actual
+/// distinct strings. Both VMs resolve through the same C PR_GetString in
+/// this binary, so what is under test is the opcode-side semantics (the
+/// .string field handling and the strcmp wiring), not PR_GetString itself.
+#[test]
+fn interpreter_string_parity() {
+    const OP_EQ_S: u16 = 12;
+    const OP_NE_S: u16 = 17;
+    const OP_NOT_S: u16 = 46;
+    const OP_RETURN: u16 = 43;
+    let _g = common::HUNK_LOCK.lock().unwrap();
+    let mut rng = Rng::new(0x51A1);
+
+    // A real string table: "" "a" "b" "ab" "xyz" — offsets 0,1,3,5,8, and
+    // 12 is one-past-the-end (resolves to "" via the size guard).
+    let mut table: Vec<u8> = Vec::new();
+    let mut put = |s: &[u8], table: &mut Vec<u8>| -> i32 {
+        let off = table.len() as i32;
+        table.extend_from_slice(s);
+        table.push(0);
+        off
+    };
+    let off_empty = put(b"", &mut table);
+    let off_a = put(b"a", &mut table);
+    let off_b = put(b"b", &mut table);
+    let off_ab = put(b"ab", &mut table);
+    let off_xyz = put(b"xyz", &mut table);
+    let ssize = table.len() as i32;
+    let offs = [off_empty, off_a, off_b, off_ab, off_xyz, ssize];
+    let n_offs = offs.len();
+
+    unsafe {
+        pr_newstrings = std::ptr::null_mut();
+        pr_strings = table.as_mut_ptr() as *mut std::ffi::c_char;
+        pr_stringssize = ssize;
+    }
+
+    for _ in 0..20_000 {
+        let mut init: Vec<f32> = (0..NG).map(|_| rng.fval()).collect();
+        // dedicated string globals: 32..36 hold string offsets; 36/37 hold
+        // an offset past the table ("") and a plain float for NOT_F noise
+        for slot in 32..36usize {
+            init[slot] = offs[rng.u32() as usize % n_offs] as f32;
+        }
+        init[36] = ssize as f32; // == table end -> ""
+        init[37] = rng.fval();
+
+        let n = 5 + (rng.u32() % 40) as usize;
+        let mut stmts = vec![dstatement_t { op: OP_DONE, a: 0, b: 0, c: 0 }];
+        for _ in 0..n {
+            let r = rng.u32() % 3;
+            let a = (32 + rng.u32() % 5) as i16; // one of the string slots
+            let b = (32 + rng.u32() % 6) as i16; // slots + the end sentinel
+            let c = (32 + rng.u32() % 5) as i16;
+            match r {
+                0 => stmts.push(dstatement_t { op: OP_EQ_S, a, b, c }),
+                1 => stmts.push(dstatement_t { op: OP_NE_S, a, b, c }),
+                _ => stmts.push(dstatement_t { op: OP_NOT_S, a, b: 0, c }),
+            }
+        }
+        stmts.push(dstatement_t { op: OP_RETURN, a: 0, b: 0, c: 0 });
+
+        let mut funcs = vec![zeroed_func(), zeroed_func()];
+        funcs[1].first_statement = 1;
+        funcs[1].locals = 0;
+        funcs[1].numparms = 0;
+
+        let mut prog: dprograms_t = unsafe { std::mem::zeroed() };
+        prog.numfunctions = funcs.len() as i32;
+        prog.numstatements = stmts.len() as i32;
+        prog.numglobals = NG as i32;
+
+        // ---- C reference ----
+        let mut g_c = init.clone();
+        unsafe {
+            pr_statements = stmts.as_mut_ptr();
+            pr_functions = funcs.as_mut_ptr();
+            progs = &mut prog;
+            pr_globals = g_c.as_mut_ptr();
+            pr_global_struct = g_c.as_mut_ptr() as *mut globalvars_t;
+            pr_depth = 0;
+            localstack_used = 0;
+            PR_ExecuteProgram(1);
+        }
+
+        // ---- Rust port ----
+        let mut g_r = init.clone();
+        unsafe {
+            pr_globals = g_r.as_mut_ptr();
+            pr_global_struct = g_r.as_mut_ptr() as *mut globalvars_t;
+            pr_exec::pr_execute_program(1);
+        }
+
+        for i in 0..NG {
+            assert_eq!(
+                g_c[i].to_bits(),
+                g_r[i].to_bits(),
+                "global[{i}] diverged: C={} Rust={}",
+                g_c[i],
+                g_r[i]
+            );
+        }
+    }
+    eprintln!("interpreter_string_parity: 20000 string programs bit-exact");
 }

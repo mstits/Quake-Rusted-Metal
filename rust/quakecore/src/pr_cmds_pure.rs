@@ -152,6 +152,9 @@ impl core::fmt::Write for FixedBuf<'_> {
 /// non-finite spellings are libc's ("  nan" unsigned, "  inf"/" -inf").
 fn write_f51(w: &mut FixedBuf, v: f32) {
     use core::fmt::Write;
+    // `v != v` is the C `v != v` NaN idiom, kept verbatim for auditability
+    // (clippy::eq_op is deny-by-default; this is the one intentional site).
+    #[allow(clippy::eq_op)]
     if v != v {
         let _ = w.write_str("  nan");
     } else if v == f32::INFINITY {

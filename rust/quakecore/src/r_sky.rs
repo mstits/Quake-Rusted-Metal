@@ -26,6 +26,7 @@
 #![allow(non_snake_case, non_upper_case_globals)]
 
 use core::ffi::c_int;
+use core::ptr::addr_of_mut;
 
 /// d_iface.h: SKYSIZE = 1 << SKYSHIFT
 pub const SKYSIZE: c_int = 1 << 7;
@@ -120,9 +121,9 @@ mod engine {
         let src = (mt as *const u8).add((*mt).offsets[0] as usize);
         init_sky(
             src,
-            newsky.as_mut_ptr(),
-            bottomsky.as_mut_ptr(),
-            bottommask.as_mut_ptr(),
+            addr_of_mut!(newsky) as *mut _,
+            addr_of_mut!(bottomsky) as *mut _,
+            addr_of_mut!(bottommask) as *mut _,
         );
         // C also set `r_skysource = newsky` here; the only readers were the
         // deleted software compositors, so the alias died with them.

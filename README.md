@@ -74,7 +74,7 @@ flowchart LR
 | beyond — spine + client + net + sound | `cmd`, `cvar`, `host`, `keys`, `console`, `draw`, `sbar`, `screen`, `view`, `menu`; the client (`cl_main`/`input`/`parse`/`demo`/`tent`); the net drivers (`net_main`/`dgrm`/`loop`/`vcr`); the whole sound system (`snd_dma`/`mix`/`mem`) | ✅ |
 | renderer — rasterizer kill | software rasterizer **deleted**; world rendered solely by the Metal path tracer; particles + sprites moved to dedicated Metal passes | ✅ |
 
-**What the port unlocks** (per [PLAN.md](PLAN.md)): a **memory-safe** engine — malicious `.bsp`/`.mdl`/`.wav`/packets and untrusted QuakeC become clean, bounds-checked errors instead of memory corruption; a **fearlessly parallel** simulation — the edict arena is now Rust-owned, and `SV_Move` collision scales **~14× across cores, bit-identical to single-threaded** (demo-safe — see [PIVOT.md](PIVOT.md)); and a **sandboxed QuakeC VM**. The Metal/Apple layer below stays native.
+**What the port unlocks** (per [PLAN.md](PLAN.md)): a **memory-safe** engine — malicious `.bsp`/`.mdl`/`.wav`/packets and untrusted QuakeC become clean, bounds-checked errors instead of memory corruption; a **fearlessly parallel** simulation — the edict arena is now Rust-owned, and `SV_Move` collision scales **~14× across cores, bit-identical to single-threaded** (demo-safe — see [PIVOT.md](PIVOT.md)); and a **bounds-checked QuakeC VM** — untrusted mod bytecode and hostile program data terminate in clean, auditable errors (D-QC-1..6) instead of memory corruption. The Metal/Apple layer below stays native.
 
 ---
 

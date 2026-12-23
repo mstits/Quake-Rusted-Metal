@@ -150,6 +150,33 @@ pub fn validate_progs(buf: &[u8]) -> Result<(), ProgsError> {
             {
                 return Err(BadFunction(i));
             }
+            // D-QC-6: numparms/parm_size windows. Vanilla trusted the record;
+            // pr_enter_function copies sum(parm_size) words to parm_start and
+            // reads the OFS_PARM0 source window, so a hostile progs with
+            // locals=0, numparms=8, parm_size=127 wrote 1016 words past the
+            // globals block. Params occupy the first `locals` words, so the
+            // copy destination must also stay inside the block, and the parm
+            // source window must exist (OFS_PARM0 = word 4, 3 words per parm
+            // — the fixed QC ABI the VM's pr_exec.rs mirrors).
+            let numparms = rd_i32(buf, o + 24).unwrap(); // dfunction_t.numparms@24
+            if !(0..=8).contains(&numparms) {
+                return Err(BadFunction(i));
+            }
+            let mut parm_sum: i64 = 0;
+            for p in 0..numparms as usize {
+                // parm_size[8] bytes start at 28; every u8 is a legal size
+                let ps = buf[o + 28 + p] as i64;
+                parm_sum += ps;
+            }
+            if parm_start as i64 + parm_sum > numglobals as i64 {
+                return Err(BadFunction(i));
+            }
+            if numparms > 0 {
+                let last_ps = buf[o + 28 + numparms as usize - 1] as i64;
+                if 4 + (numparms as i64 - 1) * 3 + last_ps > numglobals as i64 {
+                    return Err(BadFunction(i));
+                }
+            }
         }
     }
 
@@ -1118,8 +1145,26 @@ mod engine {
         pr_statements = p.add((*h).ofs_statements as usize) as *mut dstatement_t;
         pr_global_struct = p.add((*h).ofs_globals as usize) as *mut globalvars_t;
         pr_globals = pr_global_struct as *mut f32;
+        // D-QC-5 (audit fix): cap the entity field count before the size
+        // math — pr_edict_size drives the edict arena stride
+        // (sv.max_edicts * pr_edict_size) and every field-index bound. A
+        // hostile progs claiming a huge entityfields would wrap the i32
+        // arithmetic and/or balloon the arena. 8192 fields is far beyond any
+        // real progs (vanilla id progs use ~180). See DEVIATIONS.md.
+        if (*h).entityfields < 0 || (*h).entityfields > 8192 {
+            Host_Error(
+                b"ED_LoadFile: bad entityfields %i\0".as_ptr() as *const c_char,
+                (*h).entityfields,
+            );
+        }
         pr_edict_size = (*h).entityfields * 4 + size_of::<edict_t>() as c_int
             - size_of::<entvars_t>() as c_int;
+        if pr_edict_size <= 0 {
+            Host_Error(
+                b"ED_LoadFile: bad pr_edict_size %i\0".as_ptr() as *const c_char,
+                pr_edict_size,
+            );
+        }
         // lump byte-swaps are identity on little-endian.
     }
 
@@ -1153,5 +1198,48 @@ mod engine {
     #[no_mangle]
     pub unsafe extern "C" fn NUM_FOR_EDICT(e: *mut edict_t) -> c_int {
         crate::pr_edict_arena::num_for_edict(e)
+    }
+
+    // D-HARNESS-1 companion: the engine PR_GetString's engine-string path
+    // (negative offsets -> ENGINE_STRINGS) is a Rust-only extension with no
+    // C reference to difftest against, so it gets a direct unit test here.
+    #[cfg(test)]
+    mod engine_string_tests {
+        use super::*;
+
+        #[test]
+        fn pr_getstring_engine_strings_roundtrip() {
+            unsafe {
+                // progs table absent -> positive offsets report the sentinel
+                pr_strings = core::ptr::null_mut();
+                assert_eq!(
+                    core::ffi::CStr::from_ptr(PR_GetString(0)),
+                    core::ffi::CStr::from_bytes_with_nul(b"<pr_strings NULL>\0").unwrap()
+                );
+
+                let mut buf: [u8; 8] = *b"hello\0\0\0";
+                let idx = PR_SetEngineString(buf.as_ptr() as *const c_char);
+                assert!(idx < 0, "engine string must encode as a negative index");
+                // dedupe: the same pointer encodes to the same index
+                assert_eq!(PR_SetEngineString(buf.as_ptr() as *const c_char), idx);
+                // null -> 0 ("", the empty string at pr_strings[0])
+                assert_eq!(PR_SetEngineString(core::ptr::null()), 0);
+                // roundtrip resolves to the original bytes
+                let got = PR_GetString(idx);
+                assert_eq!(
+                    core::ffi::CStr::from_ptr(got),
+                    core::ffi::CStr::from_bytes_with_nul(b"hello\0").unwrap()
+                );
+                // a wild negative index past the table degrades to ""
+                let wild = PR_GetString(-(NUM_ENGINE_STRINGS as c_int) - 7);
+                assert_eq!(
+                    core::ffi::CStr::from_ptr(wild),
+                    core::ffi::CStr::from_bytes_with_nul(b"\0").unwrap()
+                );
+                // clean up: reset so other tests start from a fresh table
+                NUM_ENGINE_STRINGS = 0;
+                pr_strings = core::ptr::null_mut();
+            }
+        }
     }
 }

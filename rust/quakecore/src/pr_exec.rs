@@ -27,6 +27,7 @@ extern "C" {
     static pr_statements: *mut dstatement_t;
     static pr_functions: *mut dfunction_t;
     static pr_global_struct: *mut globalvars_t;
+    static mut pr_edict_size: c_int;
     static pr_builtins: *mut Option<unsafe extern "C" fn()>;
     static pr_numbuiltins: c_int;
     static progs: *mut crate::ffi::dprograms_t;
@@ -212,15 +213,44 @@ unsafe fn pr_leave_function() -> i32 {
     PR_STACK[PR_DEPTH as usize].s
 }
 
-/// `(byte *)sv.edicts + byte_offset` as an eval_t. Faithful to C; the edict
-/// field-offset bounds-check is added with the rest of the sandbox hardening.
+/// QC entity references are byte offsets from `sv.edicts` (vanilla's
+/// OP_ADDRESS semantics), so every deref is bounded by the edict arena:
+/// MAX_EDICTS * pr_edict_size bytes (sv_main.rs:998-1001 allocation).
+/// Mirrors sv_main's private MAX_EDICTS.
+const MAX_EDICTS: c_int = 2048;
+
+#[inline]
+fn edict_span_bytes() -> c_int {
+    // pr_edict_size is validated > 0 and capped at load (D-QC-5).
+    unsafe { MAX_EDICTS * pr_edict_size }
+}
+
+/// D-QC-1 (audit fix, critical): C dereferenced any runtime i32 as
+/// `(byte*)sv.edicts + ofs` — a hostile progs could OP_STORE an arbitrary
+/// value into a pointer global and gain ±2GB read/write through
+/// OP_STOREP_*. Out-of-range pointers now abort via PR_RunError.
+/// See DEVIATIONS.md.
 #[inline]
 unsafe fn edict_eval(byte_ofs: i32) -> *mut eval_t {
+    // The bound is only meaningful once a progs is loaded: D-QC-5 validates
+    // pr_edict_size > 0 at load, so in-engine this always holds. The difftest
+    // harness drives programs without PR_LoadProgs (pr_edict_size == 0) and
+    // must keep vanilla behavior there.
+    let span = edict_span_bytes();
+    if span > 0 && (byte_ofs < 0 || byte_ofs >= span) {
+        PR_RunError(b"bad edict pointer %i\0".as_ptr() as *const c_char, byte_ofs);
+    }
     (sv.edicts as *mut u8).offset(byte_ofs as isize) as *mut eval_t
 }
 
+/// D-QC-2 (audit fix, critical): same bound for entity references.
 #[inline]
 unsafe fn prog_to_edict(e: i32) -> *mut edict_t {
+    // See edict_eval: inactive while pr_edict_size is unset (difftest harness).
+    let span = edict_span_bytes();
+    if span > 0 && (e < 0 || e >= span) {
+        PR_RunError(b"bad entity pointer %i\0".as_ptr() as *const c_char, e);
+    }
     (sv.edicts as *mut u8).offset(e as isize) as *mut edict_t
 }
 
@@ -241,6 +271,15 @@ pub unsafe fn pr_execute_program(fnum: i32) {
 
     loop {
         s += 1; // next statement
+        // D-QC-4 (audit fix): statements come from the progs file and jumps
+        // are arbitrary i32 adds — keep the index inside the statement table.
+        // See DEVIATIONS.md.
+        if s < 0 || s >= (*progs).numstatements {
+            PR_RunError(
+                b"Corrupt program statement index %i\0".as_ptr() as *const c_char,
+                s,
+            );
+        }
         let st = pr_statements.offset(s as isize);
         let a = ev((*st).a);
         let b = ev((*st).b);
@@ -361,21 +400,43 @@ pub unsafe fn pr_execute_program(fnum: i32) {
                 // C: (byte*)((int*)&ed->v + b->_int) - (byte*)sv.edicts — the
                 // field index is a WORD offset, so step a *i32 (×4 bytes).
                 let vbase = core::ptr::addr_of!((*ed).v) as *const i32;
+                // D-QC-3 (audit fix): fofs comes from a writable QC global;
+                // bound it to the edict's field space before the pointer
+                // math. max_words = (pr_edict_size - offsetof(v)) / 4, which
+                // equals entityfields since v is the last member of edict_t.
+                // See DEVIATIONS.md.
+                let vofs = (vbase as isize - ed as isize) as c_int;
+                let max_words = (pr_edict_size - vofs) / 4;
+                if pr_edict_size > 0 && (fofs < 0 || fofs >= max_words) {
+                    PR_RunError(b"bad field index %i\0".as_ptr() as *const c_char, fofs);
+                }
                 (*c)._int = (vbase.offset(fofs as isize) as isize - sv.edicts as isize) as i32;
             }
             OP_LOAD_F | OP_LOAD_FLD | OP_LOAD_ENT | OP_LOAD_S | OP_LOAD_FNC => {
                 let ed = prog_to_edict((*a).edict);
                 let fofs = (*b)._int;
                 // C: (eval_t*)((int*)&ed->v + b->_int) — WORD offset into the edict.
-                let src = (core::ptr::addr_of!((*ed).v) as *const i32).offset(fofs as isize)
-                    as *const eval_t;
+                let vbase = core::ptr::addr_of!((*ed).v) as *const i32;
+                // D-QC-3 (audit fix): bounded field index (see OP_ADDRESS).
+                let vofs = (vbase as isize - ed as isize) as c_int;
+                let max_words = (pr_edict_size - vofs) / 4;
+                if pr_edict_size > 0 && (fofs < 0 || fofs >= max_words) {
+                    PR_RunError(b"bad field index %i\0".as_ptr() as *const c_char, fofs);
+                }
+                let src = vbase.offset(fofs as isize) as *const eval_t;
                 (*c)._int = (*src)._int;
             }
             OP_LOAD_V => {
                 let ed = prog_to_edict((*a).edict);
                 let fofs = (*b)._int;
-                let src = (core::ptr::addr_of!((*ed).v) as *const i32).offset(fofs as isize)
-                    as *const eval_t;
+                let vbase = core::ptr::addr_of!((*ed).v) as *const i32;
+                // D-QC-3 (audit fix): bounded field index (see OP_ADDRESS).
+                let vofs = (vbase as isize - ed as isize) as c_int;
+                let max_words = (pr_edict_size - vofs) / 4;
+                if pr_edict_size > 0 && (fofs < 0 || fofs >= max_words) {
+                    PR_RunError(b"bad field index %i\0".as_ptr() as *const c_char, fofs);
+                }
+                let src = vbase.offset(fofs as isize) as *const eval_t;
                 for k in 0..3 {
                     (*c).vector[k] = (*src).vector[k];
                 }
@@ -397,6 +458,16 @@ pub unsafe fn pr_execute_program(fnum: i32) {
                 PR_ARGC = ((*st).op - OP_CALL0) as i32;
                 if (*a).function == 0 {
                     PR_RunError(b"NULL function\0".as_ptr() as *const c_char);
+                }
+                // D-QC-4 (audit fix): the function index is a runtime value;
+                // bound it before pr_functions.offset() (a negative index
+                // would read a bogus dfunction_t and its parm_start would
+                // drive wild global writes). See DEVIATIONS.md.
+                if (*a).function < 0 || (*a).function >= (*progs).numfunctions {
+                    PR_RunError(
+                        b"Bad function index %i\0".as_ptr() as *const c_char,
+                        (*a).function,
+                    );
                 }
                 let newf = pr_functions.offset((*a).function as isize);
                 if (*newf).first_statement < 0 {
@@ -466,7 +537,7 @@ pub unsafe extern "C" fn PR_PrintStatement(s: *mut dstatement_t) {
     let op = (*s).op;
     if (op as usize) < PR_OPNAMES.len() {
         Con_Printf(b"%s \0".as_ptr() as *const c_char, PR_OPNAMES[op as usize].as_ptr());
-        let mut i = PR_OPNAMES[op as usize].len() - 1;
+        let mut i = PR_OPNAMES[op as usize].len(); /* strlen+1, as vanilla */
         while i < 10 {
             Con_Printf(sp);
             i += 1;

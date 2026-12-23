@@ -187,6 +187,7 @@ extern "C" {
     fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
     fn strcpy(d: *mut c_char, s: *const c_char) -> *mut c_char;
     fn strncpy(d: *mut c_char, s: *const c_char, n: usize) -> *mut c_char;
+    fn Q_strncpy(dst: *mut c_char, src: *const c_char, count: c_int);
 }
 
 #[repr(C)]
@@ -224,10 +225,17 @@ unsafe fn shownet(x: *const c_char) {
 /// error-checks and grows cl.num_entities up to `num`
 unsafe fn cl_entity_num(num: c_int) -> *mut entity_t {
     let ce = addr_of_mut!(cl_entities) as *mut entity_t;
+    // Scratch entity for discarded updates (D-CL-12, P2): C Host_Error'd on
+    // any out-of-range index — a hostile server could kill the client with
+    // one negative/oversized entity number (U_LONGENTITY, svc_spawnbaseline).
+    // The update now parses into this dummy so the message stream stays in
+    // sync; in-range indices behave exactly as vanilla.
+    static mut SCRATCH_ENTITY: core::mem::MaybeUninit<entity_t> = core::mem::MaybeUninit::uninit();
+    if num < 0 || num >= MAX_EDICTS {
+        Con_Printf(c"CL_EntityNum: %i is an invalid number\n".as_ptr(), num);
+        return addr_of_mut!(SCRATCH_ENTITY).cast::<entity_t>();
+    }
     if num >= cl.num_entities {
-        if num >= MAX_EDICTS {
-            Host_Error(c"CL_EntityNum: %i is an invalid number".as_ptr(), num);
-        }
         while cl.num_entities <= num {
             (*ce.offset(cl.num_entities as isize)).colormap = vid.colormap as *mut u8;
             cl.num_entities += 1;
@@ -257,7 +265,11 @@ unsafe fn cl_parse_start_sound_packet() {
     channel &= 7;
 
     if ent > MAX_EDICTS {
-        Host_Error(c"CL_ParseStartSoundPacket: ent = %i".as_ptr(), ent);
+        // D-CL-13 (P2): C Host_Error'd — a hostile server kills the client
+        // with one byte. All packet fields are consumed by now, so skipping
+        // the sound keeps the stream in sync.
+        Con_Printf(c"CL_ParseStartSoundPacket: ent = %i\n".as_ptr(), ent);
+        return;
     }
 
     let mut pos = [0f32; 3];
@@ -395,7 +407,10 @@ unsafe fn cl_parse_server_info() {
             Con_Printf(c"Server sent too many model precaches\n".as_ptr());
             return;
         }
-        strcpy(model_precache[nummodels].as_mut_ptr(), str_);
+        // D-CL-9 (audit fix): C strcpy'd attacker strings into MAX_QPATH
+        // slots (64 bytes); a longer name smashed the following stack
+        // entries. Q_strncpy writes <= MAX_QPATH bytes. See DEVIATIONS.md.
+        Q_strncpy(model_precache[nummodels].as_mut_ptr(), str_, 63);
         Mod_TouchModel(str_);
         nummodels += 1;
     }
@@ -413,7 +428,8 @@ unsafe fn cl_parse_server_info() {
             Con_Printf(c"Server sent too many sound precaches\n".as_ptr());
             return;
         }
-        strcpy(sound_precache[numsounds].as_mut_ptr(), str_);
+        // D-CL-9 (audit fix): as above for the sound table.
+        Q_strncpy(sound_precache[numsounds].as_mut_ptr(), str_, 63);
         S_TouchSound(str_);
         numsounds += 1;
     }
@@ -478,9 +494,13 @@ unsafe fn cl_parse_update(mut bits: c_int) {
     let modnum = if bits & U_MODEL != 0 {
         let m = MSG_ReadByte();
         if m >= MAX_MODELS as c_int {
-            Host_Error(c"CL_ParseModel: bad modnum".as_ptr());
+            // D-CL-14 (P2): C Host_Error'd (badread -1 or a hostile value);
+            // fall back to the null-model path below instead.
+            Con_Printf(c"CL_ParseModel: bad modnum %i\n".as_ptr(), m);
+            -1
+        } else {
+            m
         }
-        m
     } else {
         (*ent).baseline.modelindex
     };
@@ -519,12 +539,12 @@ unsafe fn cl_parse_update(mut bits: c_int) {
     } else {
         (*ent).baseline.colormap
     };
-    if i == 0 {
+    if i == 0 || i > cl.maxclients {
+        // D-CL-2 (audit fix): C Sys_Error'd on i > cl.maxclients (one-packet
+        // kill); fall back to the default colormap instead. i == 0 behaves
+        // exactly as before. See DEVIATIONS.md.
         (*ent).colormap = vid.colormap as *mut u8;
     } else {
-        if i > cl.maxclients {
-            Sys_Error(c"i >= cl.maxclients".as_ptr());
-        }
         (*ent).colormap = (*cl.scores.offset((i - 1) as isize)).translations.as_mut_ptr();
     }
 
@@ -697,8 +717,13 @@ unsafe fn cl_parse_clientdata(bits: c_int) {
 }
 
 unsafe fn cl_new_translation(slot: c_int) {
-    if slot > cl.maxclients {
-        Sys_Error(c"CL_NewTranslation: slot > cl.maxclients".as_ptr());
+    if slot < 0 || slot >= cl.maxclients {
+        // D-CL-6 (audit fix): C checked only the upper bound and Sys_Error'd
+        // (one-packet kill); a negative slot would have read scores[-1] and
+        // memcpy'd 16KB from OOB. Guard both ends, skip bad slots.
+        // See DEVIATIONS.md.
+        Con_Printf(c"CL_NewTranslation: bad slot %i\n".as_ptr(), slot);
+        return;
     }
     let sb = cl.scores.offset(slot as isize);
     let dest0 = (*sb).translations.as_mut_ptr();
@@ -744,7 +769,11 @@ unsafe fn cl_new_translation(slot: c_int) {
 unsafe fn cl_parse_static() {
     let i = cl.num_statics;
     if i >= MAX_STATIC_ENTITIES {
-        Host_Error(c"Too many static entities".as_ptr());
+        // D-CL-15 (P2): C Host_Error'd — a hostile map/server could kill the
+        // client with one extra static. Consume the baseline into the scratch
+        // entity and drop the static, keeping the stream in sync.
+        cl_parse_baseline(cl_entity_num(-1));
+        return;
     }
     let ent = (addr_of_mut!(cl_static_entities) as *mut entity_t).offset(i as isize);
     cl.num_statics += 1;
@@ -840,7 +869,9 @@ pub unsafe extern "C" fn CL_ParseServerMessage() {
             SVC_VERSION => {
                 let i = MSG_ReadLong();
                 if i != PROTOCOL_VERSION {
-                    Host_Error(
+                    // D-CL-16 (P2): C Host_Error'd — the long is consumed, so
+                    // warn and keep going instead of dying on one packet.
+                    Con_Printf(
                         c"CL_ParseServerMessage: Server is protocol %i instead of %i\n".as_ptr(),
                         i,
                         PROTOCOL_VERSION,
@@ -872,16 +903,31 @@ pub unsafe extern "C" fn CL_ParseServerMessage() {
                 }
             }
             SVC_SETVIEW => {
-                cl.viewentity = MSG_ReadShort();
+                let i = MSG_ReadShort();
+                // D-CL-7 (audit fix): C stored any short; a negative or
+                // out-of-range viewentity dereferenced cl_entities[viewentity]
+                // wildly in the view code. Ignore values outside the edict
+                // range. See DEVIATIONS.md.
+                if i >= 0 && i < MAX_EDICTS {
+                    cl.viewentity = i;
+                }
             }
             SVC_LIGHTSTYLE => {
                 let i = MSG_ReadByte();
                 if i >= MAX_LIGHTSTYLES {
-                    Sys_Error(c"svc_lightstyle > MAX_LIGHTSTYLES".as_ptr());
+                    // D-CL-1 (audit fix): C Sys_Error'd (one-packet kill);
+                    // consume the string and skip the style so the stream
+                    // stays aligned. See DEVIATIONS.md.
+                    Con_Printf(c"svc_lightstyle > MAX_LIGHTSTYLES\n".as_ptr());
+                    let _ = MSG_ReadString();
+                } else {
+                    let ls = (addr_of_mut!(cl_lightstyle) as *mut lightstyle_t).offset(i as isize);
+                    // D-CL-8 (audit fix): C strcpy'd unbounded into map[64]
+                    // (overflow + strlen walk); the truncated copy also keeps
+                    // R_AnimateLight's index in bounds. See DEVIATIONS.md.
+                    Q_strncpy((*ls).map.as_mut_ptr(), MSG_ReadString(), 63);
+                    (*ls).length = libc_strlen((*ls).map.as_ptr());
                 }
-                let ls = (addr_of_mut!(cl_lightstyle) as *mut lightstyle_t).offset(i as isize);
-                strcpy((*ls).map.as_mut_ptr(), MSG_ReadString());
-                (*ls).length = libc_strlen((*ls).map.as_ptr());
             }
             SVC_SOUND => {
                 cl_parse_start_sound_packet();
@@ -894,26 +940,49 @@ pub unsafe extern "C" fn CL_ParseServerMessage() {
                 Sbar_Changed();
                 let i = MSG_ReadByte();
                 if i >= cl.maxclients {
-                    Host_Error(c"CL_ParseServerMessage: svc_updatename > MAX_SCOREBOARD".as_ptr());
+                    // D-CL-5 (audit fix): C Host_Error'd (one-packet kill);
+                    // consume the name and skip the slot to stay aligned.
+                    // See DEVIATIONS.md.
+                    Con_Printf(
+                        c"CL_ParseServerMessage: svc_updatename > MAX_SCOREBOARD\n".as_ptr(),
+                    );
+                    let _ = MSG_ReadString();
+                } else {
+                    // D-CL-10 (audit fix): C strcpy'd unbounded into
+                    // name[MAX_SCOREBOARDNAME=32]. See DEVIATIONS.md.
+                    Q_strncpy(
+                        (*cl.scores.offset(i as isize)).name.as_mut_ptr(),
+                        MSG_ReadString(),
+                        31,
+                    );
                 }
-                strcpy((*cl.scores.offset(i as isize)).name.as_mut_ptr(), MSG_ReadString());
             }
             SVC_UPDATEFRAGS => {
                 Sbar_Changed();
                 let i = MSG_ReadByte();
                 if i >= cl.maxclients {
-                    Host_Error(c"CL_ParseServerMessage: svc_updatefrags > MAX_SCOREBOARD".as_ptr());
+                    // D-CL-5 (audit fix): consume the value and skip.
+                    Con_Printf(
+                        c"CL_ParseServerMessage: svc_updatefrags > MAX_SCOREBOARD\n".as_ptr(),
+                    );
+                    let _ = MSG_ReadShort();
+                } else {
+                    (*cl.scores.offset(i as isize)).frags = MSG_ReadShort();
                 }
-                (*cl.scores.offset(i as isize)).frags = MSG_ReadShort();
             }
             SVC_UPDATECOLORS => {
                 Sbar_Changed();
                 let i = MSG_ReadByte();
                 if i >= cl.maxclients {
-                    Host_Error(c"CL_ParseServerMessage: svc_updatecolors > MAX_SCOREBOARD".as_ptr());
+                    // D-CL-5 (audit fix): consume the value and skip.
+                    Con_Printf(
+                        c"CL_ParseServerMessage: svc_updatecolors > MAX_SCOREBOARD\n".as_ptr(),
+                    );
+                    let _ = MSG_ReadByte();
+                } else {
+                    (*cl.scores.offset(i as isize)).colors = MSG_ReadByte();
+                    cl_new_translation(i);
                 }
-                (*cl.scores.offset(i as isize)).colors = MSG_ReadByte();
-                cl_new_translation(i);
             }
             SVC_PARTICLE => {
                 R_ParseParticleEffect();
@@ -941,10 +1010,17 @@ pub unsafe extern "C" fn CL_ParseServerMessage() {
             SVC_SIGNONNUM => {
                 let i = MSG_ReadByte();
                 if i <= cls.signon {
-                    Host_Error(c"Received signon %i when at %i".as_ptr(), i, cls.signon);
+                    // D-CL-17 (P2): C Host_Error'd on a stale signon state —
+                    // one hostile byte killed the client. Ignore and continue.
+                    Con_Printf(
+                        c"CL_ParseServerMessage: signon %i when at %i\n".as_ptr(),
+                        i,
+                        cls.signon,
+                    );
+                } else {
+                    cls.signon = i;
+                    CL_SignonReply();
                 }
-                cls.signon = i;
-                CL_SignonReply();
             }
             SVC_KILLEDMONSTER => {
                 cl.stats[STAT_MONSTERS] += 1;
@@ -955,9 +1031,14 @@ pub unsafe extern "C" fn CL_ParseServerMessage() {
             SVC_UPDATESTAT => {
                 let i = MSG_ReadByte();
                 if i < 0 || i >= MAX_CL_STATS {
-                    Sys_Error(c"svc_updatestat: %i is invalid".as_ptr(), i);
+                    // D-CL-3 (audit fix): C Sys_Error'd (one-packet kill);
+                    // consume the value and skip the stat so the stream
+                    // stays aligned. See DEVIATIONS.md.
+                    Con_Printf(c"svc_updatestat: %i is invalid\n".as_ptr(), i);
+                    let _ = MSG_ReadLong();
+                } else {
+                    cl.stats[i as usize] = MSG_ReadLong();
                 }
-                cl.stats[i as usize] = MSG_ReadLong();
             }
             SVC_SPAWNSTATICSOUND => {
                 cl_parse_static_sound();

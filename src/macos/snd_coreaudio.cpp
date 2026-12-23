@@ -37,6 +37,11 @@ static OSStatus CoreAudio_Callback(void *inRefCon,
                                    uint32_t inNumberFrames,
                                    AudioBufferList *ioData) {
     if (!snd_initialized) return noErr;
+    // D-CA-1: the callback assumed a stereo non-interleaved float32 ABL
+    // without checking — a misconfigured unit hands us a different shape
+    // and the old code dereferenced whatever it got
+    if (!ioData || ioData->mNumberBuffers < 2) return noErr;
+    if (!ioData->mBuffers[0].mData || !ioData->mBuffers[1].mData) return noErr;
 
     float *left  = (float *)ioData->mBuffers[0].mData;
     float *right = (float *)ioData->mBuffers[1].mData;
@@ -109,6 +114,10 @@ extern "C" qboolean SNDDMA_Init(void) {
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
     if (AudioComponentInstanceNew(comp, &outputUnit) != noErr) {
         Con_Printf("SNDDMA_Init: Failed to create AudioUnit.\n");
+        // D-CA-1: failure paths used to return with sn.buffer allocated and
+        // a half-built unit alive — every retry leaked both
+        free(sn.buffer); sn.buffer = NULL;
+        shm = NULL;
         return 0;
     }
 
@@ -134,11 +143,38 @@ extern "C" qboolean SNDDMA_Init(void) {
 
     if (AudioUnitInitialize(outputUnit) != noErr) {
         Con_Printf("SNDDMA_Init: Failed to initialize AudioUnit.\n");
+        AudioComponentInstanceDispose(outputUnit);
+        outputUnit = NULL;
+        free(sn.buffer); sn.buffer = NULL;
+        shm = NULL;
         return 0;
+    }
+
+    // D-CA-1: read back the stream format the unit actually accepted. A
+    // rate the unit rejected would silently resample — the mixer paints at
+    // sn.speed, so sn.speed must equal the hardware rate, not the query.
+    {
+        AudioStreamBasicDescription actual;
+        UInt32 asize = sizeof(actual);
+        if (AudioUnitGetProperty(outputUnit, kAudioUnitProperty_StreamFormat,
+                                 kAudioUnitScope_Input, 0, &actual, &asize) == noErr
+            && actual.mSampleRate > 0.0)
+        {
+            if ((int)actual.mSampleRate != sn.speed) {
+                Con_Printf("SNDDMA_Init: unit runs at %.0f Hz (requested %d) — adopting\n",
+                           actual.mSampleRate, sn.speed);
+                sn.speed = (int)actual.mSampleRate;
+            }
+        }
     }
 
     if (AudioOutputUnitStart(outputUnit) != noErr) {
         Con_Printf("SNDDMA_Init: Failed to start AudioUnit.\n");
+        AudioUnitUninitialize(outputUnit);
+        AudioComponentInstanceDispose(outputUnit);
+        outputUnit = NULL;
+        free(sn.buffer); sn.buffer = NULL;
+        shm = NULL;
         return 0;
     }
 

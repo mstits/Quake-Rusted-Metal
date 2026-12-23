@@ -234,8 +234,7 @@ mod engine {
     use super::{
         paint_channel8, paint_channel16, s_transfer_stereo16, snd_init_scaletable, ChannelPaint, SamplePair,
     };
-    use crate::snd_ffi::{ChannelT, CvarT, DmaT, SfxCache};
-    use core::ffi::c_void;
+    use crate::snd_ffi::{ChannelT, CvarT, DmaT, SfxCache, SfxT};
     use core::ptr::{addr_of, addr_of_mut};
 
     const PAINTBUFFER_SIZE: i32 = 512;
@@ -248,7 +247,7 @@ mod engine {
         static mut channels: ChannelT; // really channel_t[MAX_CHANNELS]; the symbol is element 0
         static total_channels: i32;
         static volume: CvarT;
-        fn S_LoadSound(sfx: *mut c_void) -> *mut SfxCache;
+        fn S_LoadSound(sfx: *mut SfxT) -> *mut SfxCache;
     }
 
     // snd_mix.c-only globals, now owned here.
@@ -338,7 +337,9 @@ mod engine {
                     if ch.sfx.is_null() || (ch.leftvol == 0 && ch.rightvol == 0) {
                         continue;
                     }
-                    let sc = S_LoadSound(ch.sfx);
+                    // ch.sfx is stored as *mut c_void in the FFI channel struct;
+                    // S_LoadSound takes the typed view (same pointer bits).
+                    let sc = S_LoadSound(ch.sfx as *mut SfxT);
                     if sc.is_null() {
                         continue;
                     }

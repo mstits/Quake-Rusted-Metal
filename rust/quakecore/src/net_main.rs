@@ -38,7 +38,7 @@ const CA_DEDICATED: u32 = 0; // cls.state == ca_dedicated
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
-struct CvarT {
+pub struct CvarT {
     name: *const c_char,
     string: *const c_char,
     archive: c_int,
@@ -73,7 +73,7 @@ struct NetDriver {
 /// hostcache_t (net.h).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct HostCache {
+pub struct HostCache {
     name: [c_char; 16],
     map: [c_char; 16],
     cname: [c_char; 32],
@@ -86,7 +86,7 @@ struct HostCache {
 
 /// PollProcedure (net.h) — the scheduled-poll linked-list node.
 #[repr(C)]
-struct PollProcedure {
+pub struct PollProcedure {
     next: *mut PollProcedure,
     nextTime: f64,
     procedure: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -1206,10 +1206,10 @@ pub unsafe extern "C" fn NET_Init() {
     }
 
     if my_ipx_address[0] != 0 {
-        Con_DPrintf(c"IPX address %s\n".as_ptr(), my_ipx_address.as_ptr());
+        Con_DPrintf(c"IPX address %s\n".as_ptr(), addr_of!(my_ipx_address) as *const c_char);
     }
     if my_tcpip_address[0] != 0 {
-        Con_DPrintf(c"TCP/IP address %s\n".as_ptr(), my_tcpip_address.as_ptr());
+        Con_DPrintf(c"TCP/IP address %s\n".as_ptr(), addr_of!(my_tcpip_address) as *const c_char);
     }
 }
 

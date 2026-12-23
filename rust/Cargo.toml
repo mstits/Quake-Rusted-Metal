@@ -10,6 +10,13 @@ members = ["quakecore", "difftest", "bench"]
 # -O3-equivalent; keep debug info so the linked archive matches build.sh's -g.
 opt-level = 3
 debug = true
+# D-STR-1: a Rust panic must never unwind across the extern "C" boundary into
+# the frozen-C core (UB — the C side has no unwinder). panic=abort turns any
+# Rust panic into a defined, immediate crash of the game process. No engine
+# control flow depends on unwinding: Sys_Error/Host_Error are the C longjmp
+# path, and the only catch_unwind (workpool, sim-pool) degrades to abort-on-
+# first-panic in release, which is the honest outcome there anyway.
+panic = "abort"
 # Whole-archive LTO + a single codegen unit: libquakecore.a is one staticlib
 # consumed by a C linker, so cross-module inlining only happens here, not at
 # final link. Costs rebuild time, not correctness — verify_sim.sh stays the

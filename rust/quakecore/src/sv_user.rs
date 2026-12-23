@@ -252,7 +252,7 @@ unsafe fn sv_air_accelerate(wishveloc: &mut [f32; 3]) {
     if addspeed <= 0.0 {
         return;
     }
-    let mut accelspeed = (sv_accelerate.value as f64 * WISHSPEED as f64 * host_frametime) as f32;
+    let mut accelspeed = ((sv_accelerate.value * WISHSPEED) as f64 * host_frametime) as f32;
     if accelspeed > addspeed {
         accelspeed = addspeed;
     }
@@ -263,7 +263,10 @@ unsafe fn sv_air_accelerate(wishveloc: &mut [f32; 3]) {
 
 unsafe fn drop_punch_angle() {
     let mut len = crate::math::VectorNormalize(&mut (*sv_player).v.punchangle);
-    len -= (10.0 * host_frametime) as f32;
+    // vanilla: `len -= 10*host_frametime` — the subtract happens in double
+    // (len promoted), then stores back to float. Doing the subtract in f32
+    // double-rounds and can diverge by one ULP (D-SU-1).
+    len = (len as f64 - 10.0 * host_frametime) as f32;
     if len < 0.0 {
         len = 0.0;
     }
@@ -329,7 +332,8 @@ unsafe fn sv_water_move() {
         return;
     }
     crate::math::VectorNormalize(&mut wishvel);
-    let mut accelspeed = (sv_accelerate.value as f64 * wishspeed as f64 * host_frametime) as f32;
+    // vanilla: the float*float product rounds to f32 BEFORE the double widen
+    let mut accelspeed = ((sv_accelerate.value * wishspeed) as f64 * host_frametime) as f32;
     if accelspeed > addspeed {
         accelspeed = addspeed;
     }

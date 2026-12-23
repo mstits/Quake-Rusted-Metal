@@ -205,6 +205,10 @@ static MTL::RenderPipelineState*  _pSpritePipeline = nullptr;
 static MTL::Texture* _pRTOutputTexture = nullptr;
 static MTL::Texture* _pRTDepthTexture = nullptr;      // MetalFX temporal: depth
 static MTL::Texture* _pRTMotionTexture = nullptr;      // MetalFX temporal: motion vectors
+static MTL::Texture* _pRTNormalTexture = nullptr;      // r_rt_gi_halfres: oct-encoded face normal
+static MTL::Texture* _pGITexture = nullptr;            // r_rt_gi_halfres: half-res GI radiance
+static MTL::ComputePipelineState* _pGIHalfResState = nullptr;
+static MTL::ComputePipelineState* _pGIApplyState = nullptr;
 static MetalFX::TemporalScaler* _pTemporalScaler = nullptr;
 static struct model_s* _lastWorldModel = nullptr;
 static MTL::Texture* _pTextureAtlas = nullptr;
@@ -228,6 +232,24 @@ static MTL::ComputePipelineState* _pSVGFVarianceState  = nullptr;
 // r_svgf: 0=off, 1=temporal reprojection only, 2=temporal reprojection
 // + variance-aware bilateral modulation. Mode 2 is the full SVGF.
 static cvar_t r_svgf = {(char*)"r_svgf", (char*)"0", 1};
+
+// r_rt_tg: RT dispatch threadgroup shape. 0 = auto (threadExecutionWidth x
+// maxTotal/TEW, typically 32x32 on M-series); otherwise the square edge
+// (8/16/32). Smaller groups put more groups in flight, which hides
+// intersector latency better when the pipeline is register-bound. A/B on
+// the compile+test machine; values other than 0/8/16/32 fall back to auto.
+static cvar_t r_rt_tg = {(char*)"r_rt_tg", (char*)"0", 1};
+
+// r_rt_gi_halfres: move the diffuse-GI bounce (rtQuality >= 2) out of the
+// main path-trace kernel into a separate HALF-RESOLUTION pass. The main
+// kernel then writes a normal G-buffer and skips its inline GI loop; a
+// half-res kernel reconstructs hit position (from the existing normalized
+// depth) + normal, traces the bounce once per 2x2 quad, and a full-res
+// apply pass adds the term before the tone map (which moves to the apply
+// pass so GI sums pre-tonemap, exactly like the inline path). Same RNG
+// estimator shape as the inline loop; the 4x ray-count cut on the GI term
+// is what the A/B measures. 0 = inline GI (shipping behavior).
+static cvar_t r_rt_gi_halfres = {(char*)"r_rt_gi_halfres", (char*)"0", 1};
 
 // r_gpuprofile: when non-zero, VID_Update prints a 60-frame average of the frame
 // breakdown (semaphore wait / CPU encode / GPU compute / GPU render) to the
@@ -1225,7 +1247,7 @@ static void BuildRTXWorld() {
     // frames later. The named globals are non-owning aliases of the
     // current slot; the rings own the allocations.
     static MQUploadRing _vertRing, _idxRing, _ttiRing, _dynRing, _instRing,
-                        _entVRing, _entIRing;
+                        _entVRing, _entIRing, _offsetsRing;
     static int _ringSlot = 0;
     _ringSlot = (_ringSlot + 1) % MaxFramesInFlight;
 
@@ -1299,9 +1321,12 @@ static void BuildRTXWorld() {
     if (_pRTInstancedAS) { _pRTInstancedAS->release(); _pRTInstancedAS = nullptr; }
     _pInstanceDescBuffer = nullptr; // ring-owned; rebound below
 
-    if (!_pInstanceOffsetsBuffer) {
-        _pInstanceOffsetsBuffer = _pDevice->newBuffer(sizeof(uint32_t) * 2, MTL::ResourceStorageModeShared);
-    }
+    // D-VM-1: the instance-offsets buffer moved from a single reused shared
+    // buffer into a triple-buffered ring — the old contents() rewrite raced
+    // in-flight RT dispatches (a map change re-pairs an in-flight frame's IAS
+    // with new offsets → GPU OOB TriTexInfo read), exactly the hazard the
+    // other rings were built to avoid (see MQUploadRing above).
+    _pInstanceOffsetsBuffer = nullptr; // ring-owned; rebound below
 
     // Identity transform reused for both single- and multi-instance
     // IAS builds.
@@ -1450,7 +1475,7 @@ static void BuildRTXWorld() {
         // Populate offsets [0, worldTriCount] so the entity instance's
         // primitive_ids rebase into the triTexInfos tail.
         uint32_t offsets[2] = { 0u, _worldTriCount };
-        memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
+        _pInstanceOffsetsBuffer = _offsetsRing.write(_ringSlot, offsets, sizeof(offsets));
 
         MTL::AccelerationStructureInstanceDescriptor descs[2];
         descs[0] = makeIdentityInstance(0); // world BLAS at array index 0
@@ -1468,7 +1493,7 @@ static void BuildRTXWorld() {
             descs[0].accelerationStructureIndex = 0;
             instanceCount = 1;
             offsets[1] = 0;
-            memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
+            _pInstanceOffsetsBuffer = _offsetsRing.write(_ringSlot, offsets, sizeof(offsets));
         }
         NS::Array* blasArray = NS::Array::array(blasObjects, instanceCount);
         buildIAS(blasArray, descs, instanceCount);
@@ -1483,7 +1508,7 @@ static void BuildRTXWorld() {
         _pEntityBLASIBuffer = nullptr;
 
         uint32_t offsets[2] = { 0u, 0u };
-        memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
+        _pInstanceOffsetsBuffer = _offsetsRing.write(_ringSlot, offsets, sizeof(offsets));
 
         MTL::AccelerationStructureInstanceDescriptor desc = makeIdentityInstance(0);
         NS::Array* blasArray = NS::Array::array((NS::Object*)_pRTBLAS);
@@ -1985,6 +2010,16 @@ static void BuildPipeline() {
             return normalize(cross(v1 - v0, v2 - v0));
         }
 
+        // Octahedral encode for the r_rt_gi_halfres G-buffer (raw [-1,1] into
+        // RG16Float). The GI library keeps its own decode copy — duplicated
+        // so each library compiles in isolation.
+        float2 octEncode(float3 n) {
+            n /= (abs(n.x) + abs(n.y) + abs(n.z));
+            float2 e = n.xy;
+            if (n.z < 0.0) e = (1.0 - abs(e.yx)) * sign(e.xy);
+            return e;
+        }
+
         // Hash function for procedural effects
         float hash(float2 p) {
             return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
@@ -2071,7 +2106,9 @@ static void BuildPipeline() {
             constant int&    useReSTIR     [[buffer(20)]],
             device const Reservoir* prevReservoirs [[buffer(6)]],
             device Reservoir*       curReservoirs  [[buffer(7)]],
-            constant int&    restirReset   [[buffer(21)]])
+            constant int&    restirReset   [[buffer(21)]],
+            texture2d<float, access::write> normalTexture [[texture(4)]],
+            constant int&    giHalfRes     [[buffer(22)]])
         {
             // Local aliases so the existing shader body keeps reading
             // `vertices[i]` etc. Compiled by the optimizer into direct
@@ -2414,8 +2451,18 @@ static void BuildPipeline() {
             // Gated by rtQuality — LOW skips GI entirely, ULTRA does two
             // bounces. Each bounce is expensive, so skipping on LOW is a
             // significant perf win on M1 hardware.
+            //
+            // r_rt_gi_halfres: when armed, the GI term is produced by the
+            // half-res giHalfRes + applyGI passes later in this command
+            // buffer. This kernel only records the face normal at the exact
+            // point the inline loop would read it (post any N mutation) and
+            // defers the tone map to applyGI so GI sums pre-tonemap, byte
+            // for byte like the inline path.
             int giBounces = (rtQuality >= 4) ? 2 : (rtQuality >= 2 ? 1 : 0);
-            for (int giPass = 0; giPass < giBounces; giPass++)
+            if (giHalfRes != 0) {
+                normalTexture.write(float4(octEncode(N), 0.0, 0.0), tid);
+            }
+            if (giHalfRes == 0) for (int giPass = 0; giPass < giBounces; giPass++)
             {
                 // Cosine-weighted hemisphere sampling for Diffuse GI
                 float r1 = fract(float(seed * 23) / 4294967296.0);
@@ -2641,9 +2688,12 @@ static void BuildPipeline() {
                 color = mix(color, float3(0.20, 0.17, 0.14), fog * fog);
             }
 
-            // Filmic tone mapping (gentler curve for dark areas)
-            color = color / (color + 0.8);
-            color = pow(color, float3(0.88));
+            // Filmic tone mapping (gentler curve for dark areas).
+            // Deferred to applyGI when the half-res GI pass owns the sum.
+            if (giHalfRes == 0) {
+                color = color / (color + 0.8);
+                color = pow(color, float3(0.88));
+            }
 
             outTexture.write(float4(color, 1.0), tid);
 
@@ -2670,10 +2720,223 @@ static void BuildPipeline() {
             }
         }
     )";
+
+    // ---- r_rt_gi_halfres: separate shader library, deliberately
+    // self-contained (duplicates the tiny vertex/texinfo struct + normal/UV
+    // helpers) so a compile failure here can NEVER take down the main RT
+    // pipeline — the cvar path just disarms and the inline GI loop keeps
+    // rendering. Compiled alongside rtShaderSource in BuildPipeline.
+    const char* giShaderSource = R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        using namespace metal::raytracing;
+
+        struct RTVertex { float x, y, z, u, v; };
+        struct TriTexInfo {
+            float atlas_u, atlas_v;
+            float atlas_w, atlas_h;
+            float tex_w, tex_h;
+            float pad0, pad1;
+        };
+
+        float3 getPos(device const RTVertex* v, uint i) { return float3(v[i].x, v[i].y, v[i].z); }
+        float2 getUV(device const RTVertex* v, uint i) { return float2(v[i].u, v[i].v); }
+
+        float3 getFaceNormal(device const RTVertex* verts, device const uint* indices, uint primId) {
+            float3 v0 = getPos(verts, indices[primId*3]);
+            float3 v1 = getPos(verts, indices[primId*3+1]);
+            float3 v2 = getPos(verts, indices[primId*3+2]);
+            return normalize(cross(v1 - v0, v2 - v0));
+        }
+
+        struct GPUDynLight { float x, y, z, radius; };
+
+        // Mirrors the main pipeline's argument buffer layout (ids 0..5).
+        struct RTArgs {
+            device const RTVertex*    vertices        [[id(0)]];
+            device const uint*        indices         [[id(1)]];
+            device const TriTexInfo*  triTexInfos     [[id(2)]];
+            device const GPUDynLight* dynLights       [[id(3)]];
+            device const uint*        instanceOffsets [[id(4)]];
+            device const uint*        emissiveTris    [[id(5)]];
+        };
+
+        // Octahedral normal encode/decode; stored raw in [-1,1] RG16Float.
+        // raytraceMain keeps its own copy in the RT library — duplicated here
+        // so this library stays compilable in isolation.
+        float2 octEncode(float3 n) {
+            n /= (abs(n.x) + abs(n.y) + abs(n.z));
+            float2 e = n.xy;
+            if (n.z < 0.0) e = (1.0 - abs(e.yx)) * sign(e.xy);
+            return e;
+        }
+        float3 octDecode(float2 e) {
+            float3 n = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+            if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * sign(n.xy);
+            return normalize(n);
+        }
+
+        // Half-res diffuse GI: one cosine-weighted bounce per 2x2 quad,
+        // reproducing the inline estimator in raytraceMain (same constant
+        // keyDirCenter, same bounce shading including albedo and BSP-light
+        // factors, same sky-bounce constant). Hit position is reconstructed
+        // from the normalized depth buffer (depth = dist/100000) at the
+        // quad's nearest-surface subpixel; the normal comes from the
+        // main kernel's G-buffer write. The RNG stream is the half-res
+        // pixel's own (the spatial + temporal denoisers absorb the coarser
+        // noise); it does not have to match the inline stream.
+        kernel void giHalfRes(uint2 tid [[thread_position_in_grid]],
+            texture2d<float, access::write> giTexture [[texture(0)]],
+            texture2d<float, access::read> depthTexture [[texture(1)]],
+            texture2d<float, access::read> normalTexture [[texture(2)]],
+            texture2d<float, access::read> atlasTexture [[texture(3)]],
+            instance_acceleration_structure scene [[buffer(0)]],
+            constant float4& camOrigin [[buffer(1)]],
+            constant float4& camForward [[buffer(2)]],
+            constant float4& camRight [[buffer(3)]],
+            constant float4& camUp [[buffer(4)]],
+            constant const RTArgs& rtArgs [[buffer(5)]],
+            constant float& time [[buffer(10)]],
+            constant int& rtQuality [[buffer(15)]])
+        {
+            if (tid.x >= giTexture.get_width() || tid.y >= giTexture.get_height()) return;
+            uint W = depthTexture.get_width(), H = depthTexture.get_height();
+            uint2 base = tid * 2;
+
+            // Pick the quad's nearest-surface subpixel (min normalized depth).
+            // The sky sentinel is exactly 1.0; an all-sky quad contributes nothing.
+            float bestD = 2.0; uint2 bestPx = base;
+            for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 2; i++) {
+                uint2 px = min(base + uint2(i, j), uint2(W - 1, H - 1));
+                float d = depthTexture.read(px).r;
+                if (d < bestD) { bestD = d; bestPx = px; }
+            }
+            if (bestD >= 0.999) { giTexture.write(float4(0.0, 0.0, 0.0, 1.0), tid); return; }
+
+            // Same primary-ray reconstruction as raytraceMain, at bestPx.
+            float2 uv = (float2(bestPx) / float2((float)W, (float)H)) * 2.0 - 1.0;
+            uv.y = -uv.y; uv.x *= (float)W / (float)H;
+            float3 rayDir = normalize(camForward.xyz + uv.x * camRight.xyz + uv.y * camUp.xyz);
+            float dist = bestD * 100000.0;
+            float3 hitPos = camOrigin.xyz + rayDir * dist;
+            float3 N = octDecode(normalTexture.read(bestPx).rg);
+
+            float3 keyDirCenter = normalize(float3(0.4, 0.3, 0.85));
+            uint seed = tid.x + tid.y * 4096 + uint(time * 60.0) * 10000;
+            float3 jitter = float3(
+                fract(float(seed * 17) / 4294967296.0) * 2.0 - 1.0,
+                fract(float(seed * 23) / 4294967296.0) * 2.0 - 1.0,
+                fract(float(seed * 29) / 4294967296.0) * 2.0 - 1.0) * 0.02;
+            float3 keyDir = normalize(keyDirCenter + jitter);
+
+            device const RTVertex*    vertices        = rtArgs.vertices;
+            device const uint*        indices         = rtArgs.indices;
+            device const TriTexInfo*  triTexInfos     = rtArgs.triTexInfos;
+            device const uint*        instanceOffsets = rtArgs.instanceOffsets;
+
+            intersector<triangle_data, instancing> isect;
+            isect.assume_geometry_type(geometry_type::triangle);
+            isect.force_opacity(forced_opacity::opaque);
+
+            int giBounces = (rtQuality >= 4) ? 2 : (rtQuality >= 2 ? 1 : 0);
+            float3 gi = float3(0.0);
+            for (int giPass = 0; giPass < giBounces; giPass++)
+            {
+                float r1 = fract(float(seed * 37 + giPass * 101) / 4294967296.0);
+                float r2 = fract(float(seed * 53 + giPass * 149) / 4294967296.0);
+                float phi = r1 * 6.2831853;
+                float cosTheta = sqrt(r2);
+                float sinTheta = sqrt(1.0 - r2);
+                float3 Hs = float3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+                float3 tangent = normalize(cross(N, float3(0, 1, 0)));
+                if (length(tangent) < 0.1) tangent = normalize(cross(N, float3(1, 0, 0)));
+                float3 bitangent = cross(N, tangent);
+                float3 bounceDir = normalize(tangent * Hs.x + bitangent * Hs.y + N * Hs.z);
+
+                ray bounceRay;
+                bounceRay.origin = hitPos + N * 0.1;
+                bounceRay.direction = bounceDir;
+                bounceRay.min_distance = 0.5;
+                bounceRay.max_distance = 800.0;
+                auto bounceResult = isect.intersect(bounceRay, scene);
+                if (bounceResult.type == intersection_type::triangle) {
+                    uint bPrim = bounceResult.primitive_id;
+                    uint bPrimGlobal = instanceOffsets[bounceResult.instance_id] + bPrim;
+                    float3 bN = getFaceNormal(vertices, indices, bPrimGlobal);
+                    float bLight = max(dot(bN, keyDir), 0.0) * 0.5 + 0.2;
+                    TriTexInfo btti = triTexInfos[bPrimGlobal];
+                    float3 bColor;
+                    if (btti.atlas_w < 0.0 || btti.tex_w < 1.0) {
+                        bColor = float3(0.5, 0.4, 0.3);
+                    } else {
+                        float2 bBary = bounceResult.triangle_barycentric_coord;
+                        float bBw = 1.0 - bBary.x - bBary.y;
+                        uint bi0 = indices[bPrimGlobal*3], bi1 = indices[bPrimGlobal*3+1], bi2 = indices[bPrimGlobal*3+2];
+                        float2 bUV = getUV(vertices, bi0)*bBw + getUV(vertices, bi1)*bBary.x + getUV(vertices, bi2)*bBary.y;
+                        float btw = btti.tex_w, bth = btti.tex_h;
+                        float bsu = bUV.x - floor(bUV.x / btw) * btw;
+                        float bsv = bUV.y - floor(bUV.y / bth) * bth;
+                        bsu = clamp(bsu, 0.0f, btw - 1.0f);
+                        bsv = clamp(bsv, 0.0f, bth - 1.0f);
+                        int baw = atlasTexture.get_width(), bah = atlasTexture.get_height();
+                        int bax = clamp((int)(btti.atlas_u*(float)baw+bsu), 0, baw-1);
+                        int bay = clamp((int)(btti.atlas_v*(float)bah+bsv), 0, bah-1);
+                        bColor = atlasTexture.read(uint2(bax, bay)).rgb;
+                    }
+                    float bBspLight = max(btti.pad0, 0.2f);
+                    gi += bColor * bBspLight * 0.15; // Normal diffuse bounce
+                } else {
+                    // Bounce hits sky — add subtle sky bounce
+                    gi += float3(0.04, 0.05, 0.07);
+                }
+            }
+            giTexture.write(float4(gi, 1.0), tid);
+        }
+
+        // Full-res apply: adds the half-res GI term (bilinearly sampled) to
+        // the pre-tonemap color and performs the tone map the main kernel
+        // deferred. Sky pixels pass through unchanged — the main kernel's
+        // sky early-return already wrote their final color.
+        constexpr sampler giSampler(filter::linear, coord::normalized, address::clamp_to_edge);
+        kernel void applyGI(uint2 tid [[thread_position_in_grid]],
+            texture2d<float, access::read> inColor [[texture(0)]],
+            texture2d<float, access::sample> giTexture [[texture(1)]],
+            texture2d<float, access::read> depthTexture [[texture(2)]],
+            texture2d<float, access::write> outColor [[texture(3)]])
+        {
+            if (tid.x >= outColor.get_width() || tid.y >= outColor.get_height()) return;
+            float4 in = inColor.read(tid);
+            float d = depthTexture.read(tid).r;
+            if (d >= 0.999) { outColor.write(in, tid); return; }
+            // Full-res pixel center in image space; the half-res texture covers
+            // the same image, so this UV bilinears the 4 neighbouring texels.
+            float2 giUV = (float2(tid) + 0.5) / float2((float)depthTexture.get_width(), (float)depthTexture.get_height());
+            float3 gi = giTexture.sample(giSampler, giUV).rgb;
+            float3 sum = in.rgb + gi;
+            sum = sum / (sum + 0.8);
+            sum = pow(sum, float3(0.88));
+            outColor.write(float4(sum, 1.0), tid);
+        }
+    )";
     auto* pRTLib = _pDevice->newLibrary(NS::String::string(rtShaderSource, UTF8StringEncoding), nullptr, &pError);
     if (pRTLib) {
         auto* pRTFn = pRTLib->newFunction(NS::String::string("raytraceMain", UTF8StringEncoding));
         _pRTComputeState = _pDevice->newComputePipelineState(pRTFn, &pError);
+        // Half-res GI passes (r_rt_gi_halfres) — built from their OWN library
+        // so a compile failure there can never take down the main RT pipeline;
+        // the cvar path just disarms and the inline GI loop keeps rendering.
+        if (auto* pGILib = _pDevice->newLibrary(NS::String::string(giShaderSource, UTF8StringEncoding), nullptr, &pError)) {
+            if (auto* pGIFn = pGILib->newFunction(NS::String::string("giHalfRes", UTF8StringEncoding))) {
+                _pGIHalfResState = _pDevice->newComputePipelineState(pGIFn, &pError);
+                pGIFn->release();
+            }
+            if (auto* pGIAFn = pGILib->newFunction(NS::String::string("applyGI", UTF8StringEncoding))) {
+                _pGIApplyState = _pDevice->newComputePipelineState(pGIAFn, &pError);
+                pGIAFn->release();
+            }
+            pGILib->release();
+        }
         // Retain the function for argument-encoder derivation below.
         // Released in VID_Shutdown.
         _pRTFunction = pRTFn;
@@ -2942,6 +3205,14 @@ extern "C" void VID_Init(unsigned char *palette) {
     auto* pMotionDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRG16Float, rtW, rtH, false);
     pMotionDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead); pMotionDesc->setStorageMode(MTL::StorageModePrivate);
     _pRTMotionTexture = _pDevice->newTexture(pMotionDesc);
+    // Normal G-buffer for r_rt_gi_halfres (RG16Float, oct-encoded [-1,1])
+    auto* pNormalDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRG16Float, rtW, rtH, false);
+    pNormalDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead); pNormalDesc->setStorageMode(MTL::StorageModePrivate);
+    _pRTNormalTexture = _pDevice->newTexture(pNormalDesc);
+    // Half-res GI radiance for r_rt_gi_halfres (RGBA16Float at half RT res)
+    auto* pGIDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA16Float, (rtW + 1) / 2, (rtH + 1) / 2, false);
+    pGIDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead); pGIDesc->setStorageMode(MTL::StorageModePrivate);
+    _pGITexture = _pDevice->newTexture(pGIDesc);
     auto* pPalDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA8Unorm, 256, 1, false);
     _pPaletteTexture = _pDevice->newTexture(pPalDesc); UpdatePaletteLUT(palette);
     auto* pInterDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, vid.width, vid.height, false);
@@ -3198,6 +3469,8 @@ kernel void svgfVariance(
     Cvar_RegisterVariable(&vid_rtx);
     Cvar_RegisterVariable(&r_gpuprofile);
     Cvar_RegisterVariable(&r_svgf);
+    Cvar_RegisterVariable(&r_rt_tg);
+    Cvar_RegisterVariable(&r_rt_gi_halfres);
     Cvar_RegisterVariable(&r_frameinterp);
     Cvar_RegisterVariable(&r_capframe);
     Cvar_RegisterVariable(&r_cappath);
@@ -3893,6 +4166,12 @@ extern "C" void VID_Update(vrect_t *rects) {
         _pTemporalScaler && _pMFXOutputTexture && _pRTDepthTexture && _pRTMotionTexture &&
         MQ_GetSettings()->metalfx_mode == MQ_METALFX_TEMPORAL;
 
+    // r_rt_gi_halfres arming: decided once per frame so the main kernel's
+    // deferred tone map and the follow-up GI/apply passes always agree.
+    // Disarms automatically if the extra pipelines/textures didn't build.
+    const bool giHalfArmed = r_rt_gi_halfres.value != 0.0f && _pGIHalfResState &&
+        _pGIApplyState && _pGITexture && _pRTNormalTexture;
+
     dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t threadIndex) {
         if (threadIndex == 0) {
             // --- Thread 0: Compute Pass (Raytracing, Denoising, MetalFX) ---
@@ -3918,6 +4197,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 if (_pWorldBLAS) pCompEnc->useResource(_pWorldBLAS, MTL::ResourceUsageRead);
                 if (_pEntityBLAS) pCompEnc->useResource(_pEntityBLAS, MTL::ResourceUsageRead);
                 if (_pTextureAtlas) pCompEnc->setTexture(_pTextureAtlas, 1);
+                if (giHalfArmed && _pRTNormalTexture) pCompEnc->setTexture(_pRTNormalTexture, 4);
                 extern refdef_t r_refdef; extern vec3_t vpn, vright, vup;
                 float fOrigin[4] = { r_refdef.vieworg[0], r_refdef.vieworg[1], r_refdef.vieworg[2], 0.0f };
                 float fForward[4] = { vpn[0], vpn[1], vpn[2], 0.0f };
@@ -4014,9 +4294,79 @@ extern "C" void VID_Update(vrect_t *rects) {
                 pCompEnc->setBuffer(_pReservoirBuffers[_reservoirCurrent], 0, 7);
                 int restirResetBind = (_reservoirNeedsReset || frameTemporalReset) ? 1 : 0;
                 pCompEnc->setBytes(&restirResetBind, sizeof(int), 21);
+                int giHalfBind = giHalfArmed ? 1 : 0;
+                pCompEnc->setBytes(&giHalfBind, sizeof(int), 22);
 
-                pCompEnc->dispatchThreads(MTL::Size(_pRTOutputTexture->width(), _pRTOutputTexture->height(), 1), MTL::Size(_pRTComputeState->threadExecutionWidth(), _pRTComputeState->maxTotalThreadsPerThreadgroup() / _pRTComputeState->threadExecutionWidth(), 1));
+                // Threadgroup shape (r_rt_tg): the auto shape derives from the
+                // pipeline's reported limits (TEW x maxTotal/TEW); an explicit
+                // 8/16/32 square overrides it so the compile+test machine can
+                // A/B occupancy shapes without a rebuild. dispatchThreads
+                // covers partial edge groups, so the grid stays (w, h).
+                {
+                    int tgEdge = (int)r_rt_tg.value;
+                    MTL::Size tgSize;
+                    if ((tgEdge == 8 || tgEdge == 16 || tgEdge == 32) &&
+                        (tgEdge * tgEdge) <= (int)_pRTComputeState->maxTotalThreadsPerThreadgroup()) {
+                        tgSize = MTL::Size(tgEdge, tgEdge, 1);
+                    } else {
+                        tgSize = MTL::Size(_pRTComputeState->threadExecutionWidth(),
+                                           _pRTComputeState->maxTotalThreadsPerThreadgroup() / _pRTComputeState->threadExecutionWidth(), 1);
+                    }
+                    pCompEnc->dispatchThreads(MTL::Size(_pRTOutputTexture->width(), _pRTOutputTexture->height(), 1), tgSize);
+                }
                 pCompEnc->endEncoding();
+
+                // --- Half-res GI (r_rt_gi_halfres): trace the diffuse bounce
+                // once per 2x2 quad, then add it back and tone map at full
+                // res. Runs in this same command buffer so ordering after
+                // raytraceMain (which wrote the G-buffer and pre-tonemap
+                // color) is guaranteed, and before SVGF/denoise (which read
+                // the final color). Identical estimator to the inline loop.
+                if (giHalfArmed) {
+                    auto* pGiEnc = pCmdCompute->computeCommandEncoder();
+                    pGiEnc->setLabel(NS::String::string("GI.HalfRes", NS::UTF8StringEncoding));
+                    pGiEnc->setComputePipelineState(_pGIHalfResState);
+                    pGiEnc->setTexture(_pGITexture, 0);
+                    pGiEnc->setTexture(_pRTDepthTexture, 1);
+                    pGiEnc->setTexture(_pRTNormalTexture, 2);
+                    pGiEnc->setTexture(_pTextureAtlas, 3);
+                    pGiEnc->setAccelerationStructure(_pRTInstancedAS, 0);
+                    if (_pRTBLAS)    pGiEnc->useResource(_pRTBLAS,    MTL::ResourceUsageRead);
+                    if (_pWorldBLAS) pGiEnc->useResource(_pWorldBLAS, MTL::ResourceUsageRead);
+                    if (_pEntityBLAS) pGiEnc->useResource(_pEntityBLAS, MTL::ResourceUsageRead);
+                    pGiEnc->useResource(_pRTVertexBuffer, MTL::ResourceUsageRead);
+                    pGiEnc->useResource(_pRTIndexBuffer, MTL::ResourceUsageRead);
+                    pGiEnc->useResource(_pTriTexInfoBuffer, MTL::ResourceUsageRead);
+                    pGiEnc->useResource(_pInstanceOffsetsBuffer, MTL::ResourceUsageRead);
+                    pGiEnc->useResource(dBuf, MTL::ResourceUsageRead);
+                    pGiEnc->useResource(eBuf, MTL::ResourceUsageRead);
+                    pGiEnc->setBytes(&fOrigin, 16, 1);
+                    pGiEnc->setBytes(&fForward, 16, 2);
+                    pGiEnc->setBytes(&fRight, 16, 3);
+                    pGiEnc->setBytes(&fUp, 16, 4);
+                    pGiEnc->setBuffer(_pRTArgBuffer, 0, 5);
+                    pGiEnc->setBytes(&shaderTime, sizeof(float), 10);
+                    pGiEnc->setBytes(&rtQualityBind, sizeof(int), 15);
+                    {
+                        MTL::Size tg = MTL::Size(_pGIHalfResState->threadExecutionWidth(),
+                                                 _pGIHalfResState->maxTotalThreadsPerThreadgroup() / _pGIHalfResState->threadExecutionWidth(), 1);
+                        pGiEnc->dispatchThreads(MTL::Size(_pGITexture->width(), _pGITexture->height(), 1), tg);
+                    }
+                    pGiEnc->endEncoding();
+
+                    auto* pAppEnc = pCmdCompute->computeCommandEncoder();
+                    pAppEnc->setLabel(NS::String::string("GI.Apply", NS::UTF8StringEncoding));
+                    pAppEnc->setComputePipelineState(_pGIApplyState);
+                    pAppEnc->setTexture(_pRTOutputTexture, 0);
+                    pAppEnc->setTexture(_pGITexture, 1);
+                    pAppEnc->setTexture(_pRTDepthTexture, 2);
+                    pAppEnc->setTexture(_pRTOutputTexture, 3);
+                    pAppEnc->dispatchThreads(
+                        MTL::Size(_pRTOutputTexture->width(), _pRTOutputTexture->height(), 1),
+                        MTL::Size(_pGIApplyState->threadExecutionWidth(),
+                                  _pGIApplyState->maxTotalThreadsPerThreadgroup() / _pGIApplyState->threadExecutionWidth(), 1));
+                    pAppEnc->endEncoding();
+                }
 
                 memcpy(_prevCamOrigin, fOrigin, 16);
                 memcpy(_prevCamForward, fForward, 16);
