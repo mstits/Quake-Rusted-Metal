@@ -66,10 +66,10 @@ jobs:
       - name: Emit failure tail as annotations
         if: failure()
         run: |
-          grep -E "^error(\[[^]]+\])?:|error: could not compile|error occurred in cc-rs|panicked at|warning: unused|test result: FAILED|failures:$|^failures:|^ +[a-z_]+::|^ +test .* \.\.\. FAILED|:[0-9]+:[0-9]+: (fatal )?error:" /tmp/test_out.txt > /tmp/errs.txt || true
+          printf '::error::[diag] test_out.txt bytes=%s errs_lines=%s\n' "$(wc -c < /tmp/test_out.txt)" "$(grep -cE "error" /tmp/test_out.txt || true)"
+          grep -E "error" /tmp/test_out.txt > /tmp/errs.txt || true
           # first errors carry the root cause; the last lines carry the verdict
-          { head -5 /tmp/errs.txt; echo '...'; tail -4 /tmp/errs.txt; } | cut -c1-600 > /tmp/annot.txt
-          wc -l < /tmp/errs.txt
+          { head -4 /tmp/errs.txt; echo '...'; tail -3 /tmp/errs.txt; } | cut -c1-600 > /tmp/annot.txt
           while IFS= read -r line; do
             printf '::error::%s\n' "$line"
           done < /tmp/annot.txt
