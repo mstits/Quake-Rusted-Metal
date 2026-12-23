@@ -59,6 +59,23 @@ jobs:
           tail -150 /tmp/test_out.txt >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
+      # Step summaries aren't readable via the API, but ::error:: workflow
+      # commands become check-run annotations, which are. Emit the meat of
+      # the failure (compile errors / panics / failing test names) as
+      # annotations so the sandboxed dev machine can diagnose remotely.
+      - name: Emit failure tail as annotations
+        if: failure()
+        run: |
+          grep -E "^error(\[[^]]+\])?:|error: could not compile|panicked at|warning: unused|test result: FAILED|failures:$|^failures:|^ +[a-z_]+::|^ +test .* \.\.\. FAILED" /tmp/test_out.txt | tail -9 | cut -c1-600 > /tmp/annot.txt
+          wc -l < /tmp/annot.txt
+          while IFS= read -r line; do
+            printf '::error::%s\n' "$line"
+          done < /tmp/annot.txt
+          # always show the final lines too (cargo's verdict block)
+          tail -5 /tmp/test_out.txt | while IFS= read -r line; do
+            printf '::error::[tail] %s\n' "${line:0:600}"
+          done
+
       - name: Clippy (informational — pre-existing engine warnings expected)
         working-directory: rust
         run: cargo clippy --workspace --all-features
