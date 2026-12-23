@@ -12,12 +12,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    # macOS M1 runner: full Xcode ships the `metal`/`metallib` CLI, so this
-    # closes the one gap the dev machine (no Metal toolchain) could not:
-    # a real compile of the whole app, shaders included.
-    runs-on: macos-14
-    timeout-minutes: 60
+  # Rust gates need no macOS: the parity harnesses' C references compile with
+  # plain cc, and nothing in the test path touches AppKit/Metal.
+  rust-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -34,13 +33,38 @@ jobs:
           key: ci-rust-1.88-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: ci-rust-1.88-
 
-      - name: Build full app (C++ + Rust core + Metal shaders -> build/Quake.app)
-        run: ./build.sh
-
-      - name: Rust gates — workspace tests (all parity harnesses D-HARNESS-1..5)
+      - name: Workspace tests (all parity harnesses D-HARNESS-1..5)
         working-directory: rust
         run: cargo test --workspace
 
       - name: Clippy (informational — pre-existing engine warnings expected)
         working-directory: rust
         run: cargo clippy --workspace --all-features
+
+  # Full-app compile INCLUDING the Metal shader stage needs the metal/metallib
+  # CLI (Xcode-only). macos-14 jobs currently cancel at allocation on this
+  # account (macOS runners refused by billing/settings — ubuntu jobs run
+  # fine). continue-on-error keeps the gate visible but non-blocking until
+  # macOS runners are enabled in Settings -> Billing; then drop this flag.
+  metal-build:
+    runs-on: macos-14
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ci-rust-mac-1.88-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: ci-rust-mac-1.88-
+
+      - name: Build full app (C++ + Rust core + Metal shaders -> build/Quake.app)
+        run: ./build.sh
