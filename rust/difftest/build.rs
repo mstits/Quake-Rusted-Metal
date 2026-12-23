@@ -45,7 +45,12 @@ fn main() {
         .include(&repo)
         .include(repo.join("src/core"))
         .opt_level(3)
-        .flag_if_supported("-std=c11")
+        // gnu11, not c11: with strict -std=c11 glibc hides M_PI/M_E (POSIX
+        // extensions, not ISO), and six cref files use them — macOS math.h
+        // exposes them unconditionally, so this only ever failed on Linux.
+        // gnu11 leaves __STRICT_ANSI__ unset, which restores the default
+        // feature set with zero semantic change to the compiled C.
+        .flag_if_supported("-std=gnu11")
         .flag_if_supported("-ffp-contract=off")
         .warnings(false)
         .compile("mqcref");
@@ -76,6 +81,12 @@ fn main() {
     println!("cargo:rerun-if-changed=cref/r_sky_ref.c");
     println!("cargo:rerun-if-changed=cref/r_part_ref.c");
     println!("cargo:rerun-if-changed=cref/r_main_ref.c");
-    println!("cargo:rerun-if-changed={}", repo.join("src/core/mathlib.c").display());
-    println!("cargo:rerun-if-changed={}", repo.join("src/core/crc.c").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo.join("src/core/mathlib.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        repo.join("src/core/crc.c").display()
+    );
 }
