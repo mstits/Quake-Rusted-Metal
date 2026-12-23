@@ -120,6 +120,31 @@ builtin_t *pr_builtins;
 int pr_numbuiltins;
 server_t sv;
 
+/* D-HARNESS-1: un-stub PR_GetString. It used to return "" for everything,
+ * which made EQ_S/NE_S vacuous (every string compared equal) and left
+ * string-op semantics untested. This is the frozen C implementation
+ * verbatim (src/core/pr_edict.c); the string-parity test points
+ * pr_strings at a shared table. Note: negative offsets return "" here —
+ * the Rust ENGINE build's ENGINE_STRINGS extension is a documented
+ * deviation (pr_edict.rs:287), not exercised by this reference. */
+char *pr_strings;
+int   pr_stringssize;
+char *pr_newstrings;
+char *PR_GetString(int offset) {
+  if (!pr_strings)
+    return "<pr_strings NULL>";
+  if (offset >= 0 && offset < pr_stringssize)
+    return pr_strings + offset;
+  else if (pr_newstrings && offset >= pr_stringssize) {
+    if ((offset - pr_stringssize) > 0x1000000) /* 16MB sanity limit */
+      return "<bad offset>";
+    return pr_newstrings + (offset - pr_stringssize);
+  }
+  return "";
+}
+char *PR_GlobalString(int ofs) { (void)ofs; return ""; }
+char *PR_GlobalStringNoContents(int ofs) { (void)ofs; return ""; }
+
 /* ---- edict-arena state (the pr_edict_arena harness sets these up) ---- */
 server_static_t svs;
 int pr_edict_size;
@@ -129,6 +154,5 @@ void SV_UnlinkEdict(edict_t *ed) { (void)ed; }
 
 void ED_Print(edict_t *ed) { (void)ed; }
 void Host_Error(char *fmt, ...) { (void)fmt; abort(); }
-char *PR_GetString(int num) { (void)num; return ""; }
-char *PR_GlobalString(int ofs) { (void)ofs; return ""; }
-char *PR_GlobalStringNoContents(int ofs) { (void)ofs; return ""; }
+/* (old PR_GetString/PR_GlobalString stubs removed by D-HARNESS-1 — the real
+ * implementations live above, shared by the string-parity harness) */

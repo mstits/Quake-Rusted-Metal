@@ -13,6 +13,7 @@
 
 use crate::ffi::{dlight_t, lightstyle_t, mnode_t, msurface_t};
 use core::ffi::{c_int, c_uint};
+use core::ptr::{addr_of, addr_of_mut};
 
 pub const MAX_LIGHTSTYLES: usize = 64;
 pub const MAX_DLIGHTS: usize = 64;
@@ -261,7 +262,11 @@ mod engine {
 
     #[no_mangle]
     pub unsafe extern "C" fn R_AnimateLight() {
-        animate_light(cl.time, cl_lightstyle.as_ptr(), d_lightstylevalue.as_mut_ptr());
+        animate_light(
+            cl.time,
+            addr_of!(cl_lightstyle) as *const _,
+            addr_of_mut!(d_lightstylevalue) as *mut _,
+        );
     }
 
     #[no_mangle]
@@ -289,7 +294,7 @@ mod engine {
             &*(p as *const [f32; 3]),
             (*cl.worldmodel).nodes,
             (*cl.worldmodel).surfaces,
-            d_lightstylevalue.as_ptr(),
+            addr_of!(d_lightstylevalue) as *const _,
             !(*cl.worldmodel).lightdata.is_null(),
             r_refdef.ambientlight,
         )

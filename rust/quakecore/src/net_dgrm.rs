@@ -170,7 +170,7 @@ const _: () = {
 };
 
 #[repr(C)]
-struct PollProcedure {
+pub struct PollProcedure {
     next: *mut PollProcedure,
     nextTime: f64,
     procedure: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -447,6 +447,16 @@ pub unsafe extern "C" fn Datagram_SendMessage(sock: *mut qsocket_s, data: *mut s
     let dataLen: c_uint;
     let eom: c_uint;
 
+    if (*data).cursize > NET_MAXMESSAGE as c_int {
+        // D-NET-6 (audit fix): C's guard sits inside #ifdef DEBUG
+        // (net_dgrm.c:143); the port's MAX_MSGLEN bump to 32000 made the
+        // sendMessage[8192] overflow reachable, so the guard is live here.
+        // See DEVIATIONS.md.
+        Sys_Error(
+            c"Datagram_SendMessage: message too big %i\n".as_ptr(),
+            (*data).cursize,
+        );
+    }
     Q_memcpy(
         (*sock).sendMessage.as_mut_ptr() as *mut c_void,
         (*data).data as *const c_void,
@@ -467,7 +477,7 @@ pub unsafe extern "C" fn Datagram_SendMessage(sock: *mut qsocket_s, data: *mut s
     packetBuffer.sequence = big_long((*sock).sendSequence as c_int) as c_uint;
     (*sock).sendSequence = (*sock).sendSequence.wrapping_add(1);
     Q_memcpy(
-        packetBuffer.data.as_mut_ptr() as *mut c_void,
+        addr_of_mut!(packetBuffer.data) as *mut c_void,
         (*sock).sendMessage.as_ptr() as *const c_void,
         dataLen as c_int,
     );
@@ -501,7 +511,7 @@ pub unsafe extern "C" fn SendMessageNext(sock: *mut qsocket_s) -> c_int {
     packetBuffer.sequence = big_long((*sock).sendSequence as c_int) as c_uint;
     (*sock).sendSequence = (*sock).sendSequence.wrapping_add(1);
     Q_memcpy(
-        packetBuffer.data.as_mut_ptr() as *mut c_void,
+        addr_of_mut!(packetBuffer.data) as *mut c_void,
         (*sock).sendMessage.as_ptr() as *const c_void,
         dataLen as c_int,
     );
@@ -534,7 +544,7 @@ pub unsafe extern "C" fn ReSendMessage(sock: *mut qsocket_s) -> c_int {
     packetBuffer.length = big_long((packetLen | (NETFLAG_DATA | eom)) as c_int) as c_uint;
     packetBuffer.sequence = big_long((*sock).sendSequence.wrapping_sub(1) as c_int) as c_uint;
     Q_memcpy(
-        packetBuffer.data.as_mut_ptr() as *mut c_void,
+        addr_of_mut!(packetBuffer.data) as *mut c_void,
         (*sock).sendMessage.as_ptr() as *const c_void,
         dataLen as c_int,
     );
@@ -568,13 +578,22 @@ pub unsafe extern "C" fn Datagram_SendUnreliableMessage(
     sock: *mut qsocket_s,
     data: *mut sizebuf_t,
 ) -> c_int {
+    if (*data).cursize > MAX_DATAGRAM as c_int {
+        // D-NET-6 (audit fix): C's guard sits inside #ifdef DEBUG
+        // (net_dgrm.c:269); made live here — an oversized unreliable send
+        // would memcpy past packetBuffer.data. See DEVIATIONS.md.
+        Sys_Error(
+            c"Datagram_SendUnreliableMessage: message too big %i\n".as_ptr(),
+            (*data).cursize,
+        );
+    }
     let packetLen = NET_HEADERSIZE as c_int + (*data).cursize;
 
     packetBuffer.length = big_long((packetLen as c_uint | NETFLAG_UNRELIABLE) as c_int) as c_uint;
     packetBuffer.sequence = big_long((*sock).unreliableSendSequence as c_int) as c_uint;
     (*sock).unreliableSendSequence = (*sock).unreliableSendSequence.wrapping_add(1);
     Q_memcpy(
-        packetBuffer.data.as_mut_ptr() as *mut c_void,
+        addr_of_mut!(packetBuffer.data) as *mut c_void,
         (*data).data as *const c_void,
         (*data).cursize,
     );
@@ -594,7 +613,7 @@ pub unsafe extern "C" fn Datagram_GetMessage(sock: *mut qsocket_s) -> c_int {
     let mut ret: c_int = 0;
     let mut readaddr: qsockaddr = core::mem::zeroed();
     let mut sequence: c_uint;
-    let mut count: c_uint;
+    let count: c_uint;
 
     if (*sock).canSend == 0 && (net_time - (*sock).lastSendTime) > 1.0 {
         ReSendMessage(sock);
@@ -653,10 +672,20 @@ pub unsafe extern "C" fn Datagram_GetMessage(sock: *mut qsocket_s) -> c_int {
 
             length -= NET_HEADERSIZE;
 
+            if length > net_message.maxsize as c_uint {
+                // D-NET-2 (audit fix): C SZ_Write'd an attacker-declared
+                // length into the 8192-byte net_message and SZ_GetSpace
+                // Sys_Error'd (one-packet kill). Drop the packet instead.
+                // Unsigned compare: also catches a length underflow below 8.
+                shortPacketCount += 1;
+                ret = 0;
+                break;
+            }
+
             SZ_Clear(addr_of_mut!(net_message));
             SZ_Write(
                 addr_of_mut!(net_message),
-                packetBuffer.data.as_ptr() as *const c_void,
+                addr_of!(packetBuffer.data) as *const c_void,
                 length as c_int,
             );
 
@@ -713,6 +742,17 @@ pub unsafe extern "C" fn Datagram_GetMessage(sock: *mut qsocket_s) -> c_int {
             length -= NET_HEADERSIZE;
 
             if flags & NETFLAG_EOM != 0 {
+                if ((*sock).receiveMessageLength as c_uint).saturating_add(length)
+                    > net_message.maxsize as c_uint
+                {
+                    // D-NET-3 (audit fix): C assembled past net_message
+                    // capacity and SZ_GetSpace Sys_Error'd (one-packet
+                    // kill). Abandon the partial reassembly and drop.
+                    (*sock).receiveMessageLength = 0;
+                    shortPacketCount += 1;
+                    ret = 0;
+                    break;
+                }
                 SZ_Clear(addr_of_mut!(net_message));
                 SZ_Write(
                     addr_of_mut!(net_message),
@@ -721,7 +761,7 @@ pub unsafe extern "C" fn Datagram_GetMessage(sock: *mut qsocket_s) -> c_int {
                 );
                 SZ_Write(
                     addr_of_mut!(net_message),
-                    packetBuffer.data.as_ptr() as *const c_void,
+                    addr_of!(packetBuffer.data) as *const c_void,
                     length as c_int,
                 );
                 (*sock).receiveMessageLength = 0;
@@ -730,10 +770,21 @@ pub unsafe extern "C" fn Datagram_GetMessage(sock: *mut qsocket_s) -> c_int {
                 break;
             }
 
+            if !net_channel_room_available((*sock).receiveMessageLength, length as c_int) {
+                // D-NET-1 (audit fix): C memcpy'd the attacker-declared
+                // length into receiveMessage[8192] at a growing offset
+                // (remote memory corruption; when length exceeded the
+                // received packet it also read past packetBuffer — info
+                // leak). Abandon the reassembly and drop. See DEVIATIONS.md.
+                (*sock).receiveMessageLength = 0;
+                shortPacketCount += 1;
+                ret = 0;
+                break;
+            }
             Q_memcpy(
                 (*sock).receiveMessage.as_mut_ptr().add((*sock).receiveMessageLength as usize)
                     as *mut c_void,
-                packetBuffer.data.as_ptr() as *const c_void,
+                addr_of!(packetBuffer.data) as *const c_void,
                 length as c_int,
             );
             (*sock).receiveMessageLength += length as c_int;
@@ -851,11 +902,13 @@ unsafe extern "C" fn Test_Poll(_arg: *mut c_void) {
         }
 
         playerNumber = MSG_ReadByte() as u8;
-        Q_strcpy(name.as_mut_ptr(), MSG_ReadString());
+        // D-NET-7 (audit fix): C strcpy'd attacker strings into fixed
+        // stack buffers. Q_strncpy(dst, src, cap-1) writes <= cap bytes.
+        Q_strncpy(name.as_mut_ptr(), MSG_ReadString(), 31);
         colors = MSG_ReadLong();
         frags = MSG_ReadLong();
         connectTime = MSG_ReadLong();
-        Q_strcpy(address.as_mut_ptr(), MSG_ReadString());
+        Q_strncpy(address.as_mut_ptr(), MSG_ReadString(), 63);
 
         let _ = playerNumber;
         Con_Printf(
@@ -956,13 +1009,17 @@ unsafe extern "C" fn Test_f() {
 
 unsafe extern "C" fn Test2_Poll(_arg: *mut c_void) {
     let mut clientaddr: qsockaddr = core::mem::zeroed();
-    let mut control: c_int;
+    let control: c_int;
     let mut name = [0 as c_char; 256];
     let mut value = [0 as c_char; 256];
 
     net_landriverlevel = test2Driver;
     name[0] = 0;
 
+    // Mirrors the C `for (;;)` fallthrough shape: each pass ends in `return`
+    // or `break` to the shared Error tail, so the body runs at most once
+    // (clippy never_loop flags it; the C shape is kept for auditability).
+    #[allow(clippy::never_loop)]
     'block: loop {
         let len = read_lan(
             dfunc(),
@@ -996,14 +1053,15 @@ unsafe extern "C" fn Test2_Poll(_arg: *mut c_void) {
             break 'block;
         }
 
-        Q_strcpy(name.as_mut_ptr(), MSG_ReadString());
+        // D-NET-7 (audit fix): clamped copies; see Test_Poll.
+        Q_strncpy(name.as_mut_ptr(), MSG_ReadString(), 255);
         if name[0] == 0 {
             // Done
             closesocket_lan(dfunc(), test2Socket);
             test2InProgress = 0;
             return;
         }
-        Q_strcpy(value.as_mut_ptr(), MSG_ReadString());
+        Q_strncpy(value.as_mut_ptr(), MSG_ReadString(), 255);
 
         Con_Printf(c"%-16.16s  %-16.16s\n".as_ptr(), name.as_ptr(), value.as_ptr());
 
@@ -1207,7 +1265,7 @@ unsafe fn _Datagram_CheckNewConnections() -> *mut qsocket_s {
         getsocketaddr_lan(dfunc(), acceptsock, addr_of_mut!(newaddr));
         MSG_WriteString(addr_of_mut!(net_message), addrtostring_lan(dfunc(), addr_of_mut!(newaddr)));
         MSG_WriteString(addr_of_mut!(net_message), hostname.string);
-        MSG_WriteString(addr_of_mut!(net_message), sv.name.as_ptr());
+        MSG_WriteString(addr_of_mut!(net_message), addr_of!(sv.name) as *const c_char);
         MSG_WriteByte(addr_of_mut!(net_message), net_activeconnections);
         MSG_WriteByte(addr_of_mut!(net_message), svs.maxclients);
         MSG_WriteByte(addr_of_mut!(net_message), NET_PROTOCOL_VERSION);
@@ -1515,15 +1573,27 @@ unsafe fn _Datagram_SearchForHosts(xmit: c_int) {
 
         // add it
         hostCacheCount += 1;
-        Q_strcpy(hostcache[n as usize].name.as_mut_ptr(), MSG_ReadString());
-        Q_strcpy(hostcache[n as usize].map.as_mut_ptr(), MSG_ReadString());
+        // D-NET-4 (audit fix): C strcpy'd/strcat'd attacker-controlled
+        // names through the 16-byte hostcache fields (net_dgrm.c:1141).
+        // Clamped copies (<= 15 chars + NUL) keep vanilla's in-bounds
+        // behavior. See DEVIATIONS.md.
+        Q_strncpy(hostcache[n as usize].name.as_mut_ptr(), MSG_ReadString(), 15);
+        Q_strncpy(hostcache[n as usize].map.as_mut_ptr(), MSG_ReadString(), 15);
         hostcache[n as usize].users = MSG_ReadByte();
         hostcache[n as usize].maxusers = MSG_ReadByte();
         if MSG_ReadByte() != NET_PROTOCOL_VERSION {
-            Q_strcpy(hostcache[n as usize].cname.as_mut_ptr(), hostcache[n as usize].name.as_ptr());
+            Q_strncpy(
+                hostcache[n as usize].cname.as_mut_ptr(),
+                hostcache[n as usize].name.as_ptr(),
+                15,
+            );
             hostcache[n as usize].cname[14] = 0;
-            Q_strcpy(hostcache[n as usize].name.as_mut_ptr(), c"*".as_ptr());
-            Q_strcat(hostcache[n as usize].name.as_mut_ptr(), hostcache[n as usize].cname.as_ptr());
+            hostcache[n as usize].name[0] = b'*' as c_char;
+            Q_strncpy(
+                hostcache[n as usize].name.as_mut_ptr().add(1),
+                hostcache[n as usize].cname.as_ptr(),
+                14,
+            );
         }
         Q_memcpy(
             addr_of_mut!(hostcache[n as usize].addr) as *mut c_void,
@@ -1542,17 +1612,123 @@ unsafe fn _Datagram_SearchForHosts(xmit: c_int) {
                 continue;
             }
             if Q_strcasecmp(hostcache[n as usize].name.as_ptr(), hostcache[i as usize].name.as_ptr()) == 0 {
-                i = Q_strlen(hostcache[n as usize].name.as_ptr());
-                if i < 15 && hostcache[n as usize].name[(i - 1) as usize] > b'8' as c_char {
-                    hostcache[n as usize].name[i as usize] = b'0' as c_char;
-                    hostcache[n as usize].name[(i + 1) as usize] = 0;
-                } else {
-                    hostcache[n as usize].name[(i - 1) as usize] += 1;
-                }
+                // D-NET-5 (audit fix): the vanilla index arithmetic hit
+                // name[-1] on empty names and name[i]/name[i+1] past [16]
+                // on overflowed names (Rust: bounds panic = abort).
+                // Now a checked helper. See DEVIATIONS.md.
+                hostcache_bump_suffix(addr_of_mut!(hostcache[n as usize].name).as_mut().unwrap());
                 i = -1;
             }
             i += 1;
         }
+    }
+}
+
+// ===========================================================================
+// Hostile-input hardening (P0 audit fixes). Every behavioral deviation from
+// the frozen C on hostile input is documented in DEVIATIONS.md (D-NET-*).
+// ===========================================================================
+
+/// `NET_MAXMESSAGE` (net.h) — the per-qsocket receiveMessage/sendMessage
+/// channel size. Mirrors net_main.rs:26 (kept private there).
+const NET_MAXMESSAGE: c_int = 8192;
+
+/// Room rule for the reliable reassembly channel (the C had none): a DATA
+/// fragment of `incoming` bytes may be appended to the 8192-byte
+/// receiveMessage only while it fits. Zero-length fragments are allowed
+/// (vanilla memcpy'd 0 bytes and advanced the sequence; harmless).
+fn net_channel_room_available(receive_message_len: c_int, incoming: c_int) -> bool {
+    incoming >= 0
+        && receive_message_len >= 0
+        && receive_message_len <= NET_MAXMESSAGE as c_int
+        && incoming <= NET_MAXMESSAGE as c_int - receive_message_len
+}
+
+/// Vanilla's hostcache name-conflict suffix bump (net_dgrm.c:1163-1170),
+/// made memory-safe. C indexed name[-1] on empty names and name[i]/name[i+1]
+/// past [16] on overflowed names; Rust's bounds checks turned those into
+/// process aborts. Call with the CLAMPED copy (<= 15 chars + NUL).
+fn hostcache_bump_suffix(name: &mut [c_char; 16]) {
+    // strlen of the clamped copy: a NUL always exists within the 16 bytes.
+    let len = name.iter().position(|&c| c == 0).unwrap_or(16);
+    if len == 0 {
+        return; // D-NET-5: C read name[-1] here; nothing to suffix
+    }
+    let i = len;
+    if i < 15 && name[i - 1] > b'8' as c_char {
+        name[i] = b'0' as c_char;
+        if i + 1 < 16 {
+            name[i + 1] = 0;
+        }
+    } else {
+        name[i - 1] = name[i - 1].wrapping_add(1); // C's char++ wraps
+    }
+}
+
+#[cfg(test)]
+mod hostile_net_tests {
+    use super::*;
+
+    fn cstr16(buf: &mut [c_char; 16], s: &[u8]) {
+        for (i, &b) in s.iter().enumerate() {
+            buf[i] = b as c_char;
+        }
+        buf[s.len()] = 0;
+    }
+
+    #[test]
+    fn channel_room_rule() {
+        assert!(net_channel_room_available(0, 8192)); // fills exactly
+        assert!(net_channel_room_available(8000, 192));
+        assert!(!net_channel_room_available(8000, 193));
+        assert!(net_channel_room_available(8192, 0)); // zero-length append
+        assert!(!net_channel_room_available(8192, 1));
+        assert!(!net_channel_room_available(0, 8193)); // attacker-declared 0xFFFF
+        assert!(!net_channel_room_available(0, -1)); // defensive
+        assert!(!net_channel_room_available(-1, 0)); // defensive
+    }
+
+    #[test]
+    fn hostcache_bump_matches_vanilla_for_in_bounds_names() {
+        // Vanilla: i = strlen; if (i < 15 && name[i-1] > '8') { name[i]='0'; name[i+1]=0; }
+        //         else { name[i-1]++; }
+        let mut n = [0 as c_char; 16];
+        cstr16(&mut n, b"abc"); // last 'c' > '8' -> append '0'
+        hostcache_bump_suffix(&mut n);
+        assert_eq!(
+            &n[..5],
+            &[b'a' as c_char, b'b' as c_char, b'c' as c_char, b'0' as c_char, 0]
+        );
+
+        let mut n = [0 as c_char; 16];
+        cstr16(&mut n, b"abc8"); // '8' is not > '8' -> bump in place
+        hostcache_bump_suffix(&mut n);
+        assert_eq!(n[3], b'9' as c_char);
+
+        let mut n = [0 as c_char; 16];
+        cstr16(&mut n, b"abc9"); // '9' > '8' -> append '0' (vanilla quirk)
+        hostcache_bump_suffix(&mut n);
+        assert_eq!(n[3], b'9' as c_char);
+        assert_eq!(n[4], b'0' as c_char);
+    }
+
+    #[test]
+    fn hostcache_bump_never_indexes_out_of_bounds() {
+        // Empty name: vanilla read name[-1] (UB) / Rust panicked. Keep as-is.
+        let mut n = [0 as c_char; 16];
+        hostcache_bump_suffix(&mut n);
+        assert!(n.iter().all(|&c| c == 0));
+
+        // Full 15-char names: only the last char may change, never index 15+.
+        let mut n = [0 as c_char; 16];
+        cstr16(&mut n, b"aaaaaaaaaaaaaa8"); // 15 chars
+        hostcache_bump_suffix(&mut n);
+        assert_eq!(n[14], b'9' as c_char);
+
+        let mut n = [0 as c_char; 16];
+        cstr16(&mut n, b"aaaaaaaaaaaaaa9"); // 15 chars, i<15 false -> bump
+        hostcache_bump_suffix(&mut n);
+        assert_eq!(n[14], b':' as c_char);
     }
 }
 
@@ -1582,7 +1758,7 @@ unsafe fn _Datagram_Connect(host: *mut c_char) -> *mut qsocket_s {
     let mut reps: c_int;
     let mut start_time: f64;
     let mut control: c_int;
-    let mut reason: *const c_char;
+    let reason: *const c_char;
 
     // see if we can resolve the host name
     if getaddrfromname_lan(dfunc(), host, addr_of_mut!(sendaddr)) == -1 {
@@ -1684,7 +1860,10 @@ unsafe fn _Datagram_Connect(host: *mut c_char) -> *mut qsocket_s {
     ret = MSG_ReadByte();
     if ret == CCREP_REJECT {
         let reason = MSG_ReadString();
-        Con_Printf(reason);
+        // D-NET-8 (audit fix): C passed an attacker-controlled string as
+        // the printf FORMAT (net_dgrm.c:1309) -> vsprintf stack overflow.
+        // Print it as an argument instead. See DEVIATIONS.md.
+        Con_Printf(c"%s".as_ptr(), reason);
         Q_strncpy(addr_of_mut!(m_return_reason) as *mut c_char, reason, 31);
         return error_return(sock, newsock);
     }

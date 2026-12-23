@@ -83,7 +83,7 @@ mod tests {
 #[allow(non_snake_case, non_upper_case_globals)]
 pub mod engine {
     use super::{sbar_color_for_map, sbar_itoa};
-    use crate::ffi::{client_state_t, scoreboard_t, viddef_t};
+    use crate::ffi::{client_state_t, viddef_t};
     use core::ffi::{c_char, c_int, c_void};
     use core::ptr::{addr_of, addr_of_mut};
 
@@ -285,6 +285,7 @@ pub mod engine {
 
         fn va(fmt: *const c_char, ...) -> *mut c_char;
         fn sprintf(buf: *mut c_char, fmt: *const c_char, ...) -> c_int;
+        fn snprintf(buf: *mut c_char, n: usize, fmt: *const c_char, ...) -> c_int;
         fn memset(dest: *mut c_void, c: c_int, n: usize) -> *mut c_void;
         fn strlen(s: *const c_char) -> usize;
     }
@@ -607,8 +608,13 @@ pub mod engine {
         for i in 0..scoreboardlines {
             let k = fragsort[i as usize];
             let s = cl.scores.offset(k as isize);
-            sprintf(
+            // D-SBAR-1: the row is 20 bytes; vanilla sprintf'd "%3i %s" with a
+            // 31-char name at offset 1 — ~37 bytes into a 19-byte tail,
+            // corrupting the following rows (and past the array for the last
+            // player). Truncate instead; display reads only 20 bytes per row.
+            snprintf(
                 addr_of_mut!(scoreboardtext[i as usize][1]),
+                20 - 1, // bytes available after offset 1, NUL included
                 c"%3i %s".as_ptr(),
                 (*s).frags,
                 (*s).name.as_ptr(),

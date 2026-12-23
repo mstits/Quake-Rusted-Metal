@@ -81,10 +81,10 @@ tearing against a half-finished RT dispatch can't happen.
 The engine's game logic has been incrementally rewritten in Rust and linked into
 the same binary as `libquakecore.a`. The Apple frameworks stay native; the spine,
 simulation, the QuakeC VM, the client, the net drivers, parsers, and sound are all
-Rust now, under a hard byte-exactness gate. **57 modules live in `rust/quakecore`;
+Rust now, under a hard byte-exactness gate. **59 modules live in `rust/quakecore`;
 only 2 compiled core `.c` files remain** — `console.c` + `host.c`, the
 irreducible variadic-`printf`/`setjmp` shims forwarding to `#[no_mangle]`
-Rust helpers. The whole render front-end is Rust, ported parity-first:
+Rust helpers (plus `com_va.c` in the Apple layer for the same reason). The whole render front-end is Rust, ported parity-first:
 `r_light`, `r_part` (rand-stream exact), `r_sprite`, `r_sky` (live half;
 dead compositors deleted), `r_efrag`, and `r_main`+`r_misc` (frame setup,
 PVS marking, R_RenderView orchestration, the shared render globals) —
@@ -107,7 +107,8 @@ byte-exactness — ported code must reproduce the C *bit-for-bit* so original de
 still replay and existing servers still connect. Each module keeps a frozen copy of
 the original C (`cref/*_ref.c`) compiled with `-ffp-contract=off`; the harness fuzzes
 both implementations and asserts equality on `.to_bits()` (not `==`, so `-0.0` and
-`NaN` payloads are caught). **27 parity suites** cover the math, parsers, VM, sound
+`NaN` payloads are caught). **29 differential suites** live in `rust/difftest`
+(33 workspace test suites in total, all green) and cover the math, parsers, VM, sound
 kernels, view, and net framing. The C is retired only once its suite is green.
 
 ```mermaid

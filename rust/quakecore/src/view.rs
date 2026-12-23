@@ -565,7 +565,7 @@ pub mod engine {
     unsafe fn V_CalcBob() -> f32 {
         v_calc_bob(
             cl.time,
-            &cl.velocity,
+            &*addr_of!(cl.velocity),
             cl_bob.value,
             cl_bobcycle.value,
             cl_bobup.value,
@@ -725,15 +725,15 @@ pub mod engine {
 
         AngleVectors(
             addr_of!((*ent).angles) as *const f32,
-            forward.as_mut_ptr(),
-            right.as_mut_ptr(),
-            up.as_mut_ptr(),
+            addr_of_mut!(forward) as *mut _,
+            addr_of_mut!(right) as *mut _,
+            addr_of_mut!(up) as *mut _,
         );
 
-        let side = dot(&from, &right);
+        let side = dot(&from, &*addr_of!(right));
         v_dmg_roll = count * side * v_kickroll.value;
 
-        let side = dot(&from, &forward);
+        let side = dot(&from, &*addr_of!(forward));
         v_dmg_pitch = count * side * v_kickpitch.value;
 
         v_dmg_time = v_kicktime.value;
@@ -892,9 +892,15 @@ pub mod engine {
                 b += (cs.percent * (cs.destcolor[2] - b)) >> 8;
             }
 
-            pal[np] = gammatable[r as usize];
-            pal[np + 1] = gammatable[g as usize];
-            pal[np + 2] = gammatable[b as usize];
+            // D-VIEW-1: the cshift percent is attacker-influenced (a hostile
+            // server can spam "bf" via stufftext; damage flashes stack too),
+            // so r/g/b can leave [0,255] — the C read the 1024-byte
+            // gammatable out of bounds (UB); clamp instead. For percent in
+            // [0,255] the blend math already stays in range, so legit output
+            // is unchanged.
+            pal[np] = gammatable[r.clamp(0, 255) as usize];
+            pal[np + 1] = gammatable[g.clamp(0, 255) as usize];
+            pal[np + 2] = gammatable[b.clamp(0, 255) as usize];
             np += 3;
         }
 
@@ -1025,10 +1031,10 @@ pub mod engine {
         v_calc_view_roll(
             &mut va,
             &(*ent).angles,
-            &cl.velocity,
+            &*addr_of!(cl.velocity),
             cl_rollangle.value,
             cl_rollspeed.value,
-            &mut v_dmg_time,
+            &mut *addr_of_mut!(v_dmg_time),
             v_kicktime.value,
             v_dmg_roll,
             v_dmg_pitch,

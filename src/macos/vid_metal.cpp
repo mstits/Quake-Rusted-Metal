@@ -1225,7 +1225,7 @@ static void BuildRTXWorld() {
     // frames later. The named globals are non-owning aliases of the
     // current slot; the rings own the allocations.
     static MQUploadRing _vertRing, _idxRing, _ttiRing, _dynRing, _instRing,
-                        _entVRing, _entIRing;
+                        _entVRing, _entIRing, _offsetsRing;
     static int _ringSlot = 0;
     _ringSlot = (_ringSlot + 1) % MaxFramesInFlight;
 
@@ -1299,9 +1299,12 @@ static void BuildRTXWorld() {
     if (_pRTInstancedAS) { _pRTInstancedAS->release(); _pRTInstancedAS = nullptr; }
     _pInstanceDescBuffer = nullptr; // ring-owned; rebound below
 
-    if (!_pInstanceOffsetsBuffer) {
-        _pInstanceOffsetsBuffer = _pDevice->newBuffer(sizeof(uint32_t) * 2, MTL::ResourceStorageModeShared);
-    }
+    // D-VM-1: the instance-offsets buffer moved from a single reused shared
+    // buffer into a triple-buffered ring — the old contents() rewrite raced
+    // in-flight RT dispatches (a map change re-pairs an in-flight frame's IAS
+    // with new offsets → GPU OOB TriTexInfo read), exactly the hazard the
+    // other rings were built to avoid (see MQUploadRing above).
+    _pInstanceOffsetsBuffer = nullptr; // ring-owned; rebound below
 
     // Identity transform reused for both single- and multi-instance
     // IAS builds.
@@ -1450,7 +1453,7 @@ static void BuildRTXWorld() {
         // Populate offsets [0, worldTriCount] so the entity instance's
         // primitive_ids rebase into the triTexInfos tail.
         uint32_t offsets[2] = { 0u, _worldTriCount };
-        memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
+        _pInstanceOffsetsBuffer = _offsetsRing.write(_ringSlot, offsets, sizeof(offsets));
 
         MTL::AccelerationStructureInstanceDescriptor descs[2];
         descs[0] = makeIdentityInstance(0); // world BLAS at array index 0
@@ -1468,7 +1471,7 @@ static void BuildRTXWorld() {
             descs[0].accelerationStructureIndex = 0;
             instanceCount = 1;
             offsets[1] = 0;
-            memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
+            _pInstanceOffsetsBuffer = _offsetsRing.write(_ringSlot, offsets, sizeof(offsets));
         }
         NS::Array* blasArray = NS::Array::array(blasObjects, instanceCount);
         buildIAS(blasArray, descs, instanceCount);
@@ -1483,7 +1486,7 @@ static void BuildRTXWorld() {
         _pEntityBLASIBuffer = nullptr;
 
         uint32_t offsets[2] = { 0u, 0u };
-        memcpy(_pInstanceOffsetsBuffer->contents(), offsets, sizeof(offsets));
+        _pInstanceOffsetsBuffer = _offsetsRing.write(_ringSlot, offsets, sizeof(offsets));
 
         MTL::AccelerationStructureInstanceDescriptor desc = makeIdentityInstance(0);
         NS::Array* blasArray = NS::Array::array((NS::Object*)_pRTBLAS);

@@ -712,7 +712,7 @@ unsafe fn sv_walk_move(ent: *mut edict_t) {
     }
 }
 
-unsafe fn sv_physics_client(ent: *mut edict_t, num: c_int) {
+unsafe fn sv_physics_client(ent: *mut edict_t, num: c_int, par: bool) {
     if (*svs.clients.offset((num - 1) as isize)).active == 0 {
         return; // unconnected slot
     }
@@ -741,7 +741,7 @@ unsafe fn sv_physics_client(ent: *mut edict_t, num: c_int) {
             sv_walk_move(ent);
         }
         MOVETYPE_TOSS | MOVETYPE_BOUNCE => {
-            sv_physics_toss(ent);
+            sv_physics_toss(ent, par);
         }
         MOVETYPE_FLY => {
             if sv_run_think(ent) == 0 {
@@ -787,7 +787,7 @@ unsafe fn sv_physics_noclip(ent: *mut edict_t) {
     SV_LinkEdict(ent, 0);
 }
 
-unsafe fn sv_check_water_transition(ent: *mut edict_t) {
+unsafe fn sv_check_water_transition(ent: *mut edict_t, par: bool) {
     let cont = SV_PointContents((*ent).v.origin.as_ptr());
     if (*ent).v.watertype == 0.0 {
         // just spawned here
@@ -798,20 +798,20 @@ unsafe fn sv_check_water_transition(ent: *mut edict_t) {
 
     if cont <= CONTENTS_WATER {
         if (*ent).v.watertype == CONTENTS_EMPTY as f32 {
-            SV_StartSound(ent, 0, c"misc/h2ohit1.wav".as_ptr(), 255, 1.0);
+            splash_sound(ent, par);
         }
         (*ent).v.watertype = cont as f32;
         (*ent).v.waterlevel = 1.0;
     } else {
         if (*ent).v.watertype != CONTENTS_EMPTY as f32 {
-            SV_StartSound(ent, 0, c"misc/h2ohit1.wav".as_ptr(), 255, 1.0);
+            splash_sound(ent, par);
         }
         (*ent).v.watertype = CONTENTS_EMPTY as f32;
         (*ent).v.waterlevel = cont as f32;
     }
 }
 
-unsafe fn sv_physics_toss(ent: *mut edict_t) {
+unsafe fn sv_physics_toss(ent: *mut edict_t, par: bool) {
     // regular thinking
     if sv_run_think(ent) == 0 {
         return;
@@ -888,7 +888,47 @@ unsafe fn sv_physics_toss(ent: *mut edict_t) {
         }
     }
 
-    sv_check_water_transition(ent);
+    sv_check_water_transition(ent, par);
+}
+
+/// Emit (or defer, in the parallel pass) an entity's water-entry/exit splash.
+/// D-SV-2: `SV_StartSound` appends to the C `sv.datagram`, which is not
+/// thread-safe — the parallel pass queues the request instead and
+/// `sv_flush_deferred_sounds` replays it after the physics loops in entity
+/// index order (deterministic, race-free). Serial behavior is unchanged.
+unsafe fn splash_sound(ent: *mut edict_t, par: bool) {
+    if par {
+        let idx =
+            ((ent as usize - sv.edicts as usize) / pr_edict_size as usize) as c_int;
+        if let Ok(mut q) = SOUND_QUEUE.lock() {
+            q.push(idx);
+        }
+    } else {
+        SV_StartSound(ent, 0, c"misc/h2ohit1.wav".as_ptr(), 255, 1.0);
+    }
+}
+
+/// Deferred sound requests from the parallel pass — see splash_sound.
+static SOUND_QUEUE: std::sync::Mutex<Vec<c_int>> = std::sync::Mutex::new(Vec::new());
+
+/// Replay deferred splash sounds after the physics loops, sorted by entity
+/// index. An entity can transition at most once per frame, so index order is
+/// total and the replay matches what a serial pass would have emitted.
+unsafe fn sv_flush_deferred_sounds() {
+    let reqs = match SOUND_QUEUE.lock() {
+        Ok(mut q) => {
+            if q.is_empty() {
+                return;
+            }
+            q.sort_unstable();
+            std::mem::take(&mut *q)
+        }
+        Err(_) => return,
+    };
+    for idx in reqs {
+        let e = edict_at(idx, pr_edict_size as usize);
+        SV_StartSound(e, 0, c"misc/h2ohit1.wav".as_ptr(), 255, 1.0);
+    }
 }
 
 /// A deferred debris-spawn request — see the sv_debris hook in
@@ -942,7 +982,7 @@ unsafe fn sv_spawn_debris() {
     }
 }
 
-unsafe fn sv_physics_step(ent: *mut edict_t) {
+unsafe fn sv_physics_step(ent: *mut edict_t, par: bool) {
     // freefall if not onground
     if (*ent).v.flags as c_int & (FL_ONGROUND | FL_FLY | FL_SWIM) == 0 {
         let hitsound = (*ent).v.velocity[2] < sv_gravity.value * -0.1;
@@ -959,26 +999,26 @@ unsafe fn sv_physics_step(ent: *mut edict_t) {
     }
 
     sv_run_think(ent);
-    sv_check_water_transition(ent);
+    sv_check_water_transition(ent, par);
 }
 
 /// One entity's physics step — the body of the SV_Physics loop, factored so both
 /// the serial loop and the parallel pass dispatch through it.
 #[inline]
-unsafe fn step_one(ent: *mut edict_t, i: c_int) {
+unsafe fn step_one(ent: *mut edict_t, i: c_int, par: bool) {
     if (*pr_global_struct).force_retouch != 0.0 {
         SV_LinkEdict(ent, 1); // force retouch even for stationary
     }
     if i > 0 && i <= svs.maxclients {
-        sv_physics_client(ent, i);
+        sv_physics_client(ent, i, par);
     } else {
         match (*ent).v.movetype as c_int {
             MOVETYPE_PUSH => sv_physics_pusher(ent),
             MOVETYPE_NONE => sv_physics_none(ent),
             MOVETYPE_NOCLIP => sv_physics_noclip(ent),
-            MOVETYPE_STEP => sv_physics_step(ent),
+            MOVETYPE_STEP => sv_physics_step(ent, par),
             MOVETYPE_TOSS | MOVETYPE_BOUNCE | MOVETYPE_FLY | MOVETYPE_FLYMISSILE => {
-                sv_physics_toss(ent)
+                sv_physics_toss(ent, par)
             }
             mt => {
                 Sys_Error(c"SV_Physics: bad movetype %i".as_ptr(), mt);
@@ -1002,7 +1042,7 @@ unsafe fn run_parallel_set(n: c_int, base: usize, stride: usize, maxcl: c_int, s
     crate::pr_edict_arena::EdictArena::current().par_each(0, n, move |e| {
         let i = ((e as usize - base) / stride) as c_int;
         if i > maxcl && safe[i as usize] && (*e).free == 0 && (*e).v.solid == SOLID_NOT as f32 {
-            step_one(e, i);
+            step_one(e, i, true);
         }
     });
 }
@@ -1048,7 +1088,9 @@ unsafe fn sv_physics_parallel(n: c_int) {
         let nsafe = (0..n).filter(|&i| par_ok(i)).count() as c_int;
         Con_DPrintf(c"sv_parallel: %i/%i entities parallel-safe\n".as_ptr(), nsafe, n);
         // run the parallel set both ways from the same start state and compare
-        let bytes = (n * pr_edict_size) as usize;
+        // (usize math: n * pr_edict_size in c_int could overflow for a hostile
+        // progs that bloats pr_edict_size)
+        let bytes = (n as usize) * (pr_edict_size as usize);
         let snap = &mut *core::ptr::addr_of_mut!(CHECK_SNAP);
         snap.clear();
         snap.extend_from_slice(core::slice::from_raw_parts(sv.edicts as *const u8, bytes));
@@ -1057,16 +1099,19 @@ unsafe fn sv_physics_parallel(n: c_int) {
         par_result.clear();
         par_result.extend_from_slice(core::slice::from_raw_parts(sv.edicts as *const u8, bytes));
         core::ptr::copy_nonoverlapping(snap.as_ptr(), sv.edicts as *mut u8, bytes);
-        // the probe run queued its own debris requests; the serial rerun
+        // the probe run queued its own debris/sound requests; the serial rerun
         // below re-queues the same impacts — drop the probe's copies
         if let Ok(mut q) = DEBRIS_QUEUE.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = SOUND_QUEUE.lock() {
             q.clear();
         }
         let mut ent = sv.edicts;
         let mut i = 0;
         while i < n {
             if par_ok(i) {
-                step_one(ent, i);
+                step_one(ent, i, false);
             }
             i += 1;
             ent = next_edict(ent);
@@ -1088,7 +1133,7 @@ unsafe fn sv_physics_parallel(n: c_int) {
             let mut i = 0;
             while i < n {
                 if par_ok(i) {
-                    step_one(ent, i);
+                    step_one(ent, i, false);
                 }
                 i += 1;
                 ent = next_edict(ent);
@@ -1101,7 +1146,7 @@ unsafe fn sv_physics_parallel(n: c_int) {
     let mut i = 0;
     while i < n {
         if (*ent).free == 0 && !par_ok(i) {
-            step_one(ent, i);
+            step_one(ent, i, false);
         }
         i += 1;
         ent = next_edict(ent);
@@ -1175,7 +1220,7 @@ pub unsafe extern "C" fn SV_Physics() {
         let mut i = 0;
         while i < n {
             if (*ent).free == 0 {
-                step_one(ent, i);
+                step_one(ent, i, false);
             }
             i += 1;
             ent = next_edict(ent);
@@ -1189,6 +1234,7 @@ pub unsafe extern "C" fn SV_Physics() {
     // spawn this frame's deferred battlefield debris (no-op unless sv_debris
     // queued requests) — serial, index-sorted, after all physics ran
     sv_spawn_debris();
+    sv_flush_deferred_sounds();
 
     sv.time += host_frametime;
 

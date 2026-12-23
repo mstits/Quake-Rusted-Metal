@@ -24,6 +24,7 @@
 
 use crate::ffi::vrect_t;
 use core::ffi::c_int;
+use core::ptr::addr_of;
 
 const XCENTERING: f64 = 1.0 / 2.0;
 const YCENTERING: f64 = 1.0 / 2.0;
@@ -452,7 +453,7 @@ mod engine {
             scr_fov.value,
             r_aliastransbase.value,
             r_aliastransadj.value,
-            VIEW_CHANGED_SCRATCH.as_mut_ptr(),
+            addr_of_mut!(VIEW_CHANGED_SCRATCH) as *mut _,
         );
         xscaleshrink = VIEW_CHANGED_SCRATCH[6];
         yscaleshrink = VIEW_CHANGED_SCRATCH[7];
@@ -541,15 +542,15 @@ mod engine {
         modelorg = r_refdef.vieworg;
         r_origin = r_refdef.vieworg;
         AngleVectors(
-            r_refdef.viewangles.as_ptr(),
-            vpn.as_mut_ptr(),
-            vright.as_mut_ptr(),
-            vup.as_mut_ptr(),
+            addr_of!(r_refdef.viewangles) as *const _,
+            addr_of_mut!(vpn) as *mut _,
+            addr_of_mut!(vright) as *mut _,
+            addr_of_mut!(vup) as *mut _,
         );
 
         // current viewleaf
         r_oldviewleaf = r_viewleaf;
-        r_viewleaf = Mod_PointInLeaf(r_origin.as_ptr(), cl.worldmodel);
+        r_viewleaf = Mod_PointInLeaf(addr_of!(r_origin) as *const _, cl.worldmodel);
 
         // Warp rendering stays force-disabled (the software warp path is
         // gone); the flag pair is kept so the view-changed trigger below

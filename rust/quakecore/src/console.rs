@@ -216,7 +216,7 @@ pub unsafe extern "C" fn Con_ToggleConsole_f() {
     memset(
         addr_of_mut!(con_times) as *mut c_void,
         0,
-        core::mem::size_of_val(&con_times),
+        core::mem::size_of_val(&*addr_of!(con_times)),
     );
 }
 

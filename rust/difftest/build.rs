@@ -22,6 +22,9 @@ fn main() {
         .file("cref/pr_edict_arena_ref.c")
         .file("cref/world_ref.c")
         .file("cref/sv_phys_ref.c")
+        .file("cref/sv_user_ref.c")
+        .file("cref/sv_main_ref.c")
+        .file("cref/cl_parse_ref.c")
         .file("cref/view_ref.c")
         .file("cref/snd_mem_ref.c")
         .file("cref/snd_mix_ref.c")
@@ -55,6 +58,9 @@ fn main() {
     println!("cargo:rerun-if-changed=cref/pr_edict_arena_ref.c");
     println!("cargo:rerun-if-changed=cref/world_ref.c");
     println!("cargo:rerun-if-changed=cref/sv_phys_ref.c");
+    println!("cargo:rerun-if-changed=cref/sv_user_ref.c");
+    println!("cargo:rerun-if-changed=cref/sv_main_ref.c");
+    println!("cargo:rerun-if-changed=cref/cl_parse_ref.c");
     println!("cargo:rerun-if-changed=cref/view_ref.c");
     println!("cargo:rerun-if-changed=cref/snd_mem_ref.c");
     println!("cargo:rerun-if-changed=cref/snd_mix_ref.c");

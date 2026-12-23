@@ -108,6 +108,16 @@ fn cell(p: f32) -> i32 {
     (p / CELL).floor() as i32
 }
 
+/// D-SI-1: a non-finite bound (hostile QC `setorigin(e, 1e30)` or an
+/// overflowing velocity reaching the swept box) saturates `cell()` to
+/// ±i32::MAX — the span loop below would sweep ~2^31 cells per axis and hang
+/// the server for the frame. Such an entity is never parallel-safe (it runs
+/// on the vanilla serial path instead) and must never enter the grid.
+#[inline]
+fn bounds_finite(b: &Aabb) -> bool {
+    b.min.iter().chain(b.max.iter()).all(|v| v.is_finite())
+}
+
 /// Reusable working buffers for `classify`, so the per-frame server hot path can
 /// keep them across frames instead of allocating a fresh grid + mask each time.
 #[derive(Default)]
@@ -121,10 +131,12 @@ impl ClassifyScratch {
     /// Same result as the free `classify`, no per-call allocation in steady state
     /// (the grid keeps its buckets via `clear`, the mask its capacity).
     pub fn classify(&mut self, ents: &[EntDesc]) -> &[bool] {
-        // first cut: think-safe, non-pusher, active
+        // first cut: think-safe, non-pusher, active, finite bounds (D-SI-1)
         self.safe.clear();
-        self.safe
-            .extend(ents.iter().map(|e| e.active && e.think_safe && !e.is_pusher));
+        self.safe.extend(
+            ents.iter()
+                .map(|e| e.active && e.think_safe && !e.is_pusher && bounds_finite(&e.bounds)),
+        );
 
         // broad phase: bucket every active entity into the grid cells its box spans.
         // clear() per cell keeps the inner Vec allocations; remove fully-empty cells.
@@ -132,7 +144,7 @@ impl ClassifyScratch {
             v.clear();
         }
         for (i, e) in ents.iter().enumerate() {
-            if !e.active {
+            if !e.active || !bounds_finite(&e.bounds) {
                 continue;
             }
             let b = &e.bounds;
@@ -185,6 +197,37 @@ mod tests {
     fn disjoint_pair_both_safe() {
         let e = vec![ent([0.0, 0.0, 0.0], 16.0), ent([1000.0, 0.0, 0.0], 16.0)];
         assert_eq!(classify(&e), vec![true, true]);
+    }
+
+    /// D-SI-1: non-finite bounds must not hang the classifier (saturating
+    /// cell casts used to sweep ~2^31 cells per axis) and the entity must
+    /// fall back to the serial path (never parallel-safe). The test proving
+    /// non-hang is that it completes at all.
+    #[test]
+    fn nonfinite_bounds_never_safe_and_never_hangs() {
+        let mut e: Vec<EntDesc> = (0..64)
+            .map(|i| ent([i as f32 * 500.0, 0.0, 0.0], 16.0))
+            .collect();
+        e.push(EntDesc {
+            bounds: Aabb { min: [-f32::INFINITY; 3], max: [f32::INFINITY; 3] },
+            think_safe: true,
+            is_pusher: false,
+            active: true,
+        });
+        let mask = classify(&e);
+        assert!(!mask[64], "non-finite entity must not be parallel-safe");
+        assert!(mask[..64].iter().all(|s| *s), "finite entities unaffected");
+
+        let mut e2: Vec<EntDesc> = (0..8)
+            .map(|i| ent([i as f32 * 500.0, 0.0, 0.0], 16.0))
+            .collect();
+        e2.push(EntDesc {
+            bounds: Aabb { min: [f32::NAN; 3], max: [f32::NAN; 3] },
+            think_safe: true,
+            is_pusher: false,
+            active: true,
+        });
+        assert!(!classify(&e2)[8]);
     }
 
     #[test]

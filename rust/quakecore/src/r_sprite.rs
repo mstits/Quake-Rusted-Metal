@@ -19,6 +19,7 @@
 use crate::ffi::{msprite_t, mspriteframe_t, mspritegroup_t, spriteframetype_t_SPR_SINGLE};
 use crate::math::{AngleVectors, VectorNormalize};
 use core::ffi::c_int;
+use core::ptr::{addr_of, addr_of_mut};
 
 // The same libm the C engine links (see math.rs).
 extern "C" {
@@ -326,7 +327,7 @@ mod engine {
         let (desc_vup, desc_vright, desc_vpn) = match sprite_axes(
             (*psprite).type_,
             &(*ent).angles,
-            &modelorg,
+            &*addr_of!(modelorg),
             &vpn,
             &vright,
             &vup,
@@ -345,8 +346,8 @@ mod engine {
         rotate_sprite(
             (*psprite).beamlength,
             &desc_vpn,
-            &mut r_entorigin,
-            &mut modelorg,
+            &mut *addr_of_mut!(r_entorigin),
+            &mut *addr_of_mut!(modelorg),
         );
 
         // Stage the world-space quad for the Metal textured-quad pass
@@ -361,8 +362,8 @@ mod engine {
             (*pspriteframe).down,
             (*pspriteframe).left,
             (*pspriteframe).right,
-            &r_entorigin,
-            &modelorg,
+            &*addr_of!(r_entorigin),
+            &*addr_of!(modelorg),
         ) {
             MQ_AddSprite(
                 corner.as_ptr(),

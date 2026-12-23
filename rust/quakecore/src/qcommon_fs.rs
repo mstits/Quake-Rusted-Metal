@@ -557,7 +557,7 @@ const MAX_NUM_ARGVS: usize = 50;
 const NUM_SAFE_ARGVS: usize = 7;
 
 #[repr(C)]
-struct CvarT {
+pub struct CvarT {
     name: *const c_char,
     string: *const c_char,
     archive: c_int,

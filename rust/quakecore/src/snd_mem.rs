@@ -204,8 +204,14 @@ pub fn resample_sfx(
     out: &mut [u8],
 ) -> (i32, i32) {
     let stepscale = inrate as f32 / outrate as f32; // usually 0.5, 1, or 2
-    let outcount = (in_length as f32 / stepscale) as i32;
     let out_width = if loadas8bit { 1 } else { inwidth };
+    // A zero (or non-finite) rate makes stepscale 0/NaN -> outcount +inf ->
+    // i32::MAX and the loop walks far past `out`. Valid input never hits
+    // this (all callers gate the rate), so the difftest kernel is unaffected.
+    if !(stepscale > 0.0) {
+        return (0, out_width);
+    }
+    let outcount = (in_length as f32 / stepscale) as i32;
 
     if stepscale == 1.0 && inwidth == 1 && out_width == 1 {
         // fast special case: 8-bit unsigned -> signed, 1:1
@@ -279,7 +285,13 @@ mod engine {
         let sc = &mut *sc;
         let speed = (*(*addr_of!(shm))).speed;
         let stepscale = inrate as f32 / speed as f32;
-        let in_length = sc.length; // = info.samples
+        // D-SND-2: clamp the declared sample count to the PCM bytes actually
+        // loaded. A hostile (or sloppy) data-chunk length must not walk the
+        // resampler past the file buffer — the C over-read adjacent heap here.
+        // Well-formed files are unaffected: samples <= available bytes.
+        let width_now = sc.width.max(1);
+        let avail_samples = (data_len / width_now as usize) as i32;
+        let in_length = sc.length.clamp(0, avail_samples); // = min(info.samples, avail)
         let load8 = (*addr_of!(loadas8bit)).value != 0.0;
 
         let input = core::slice::from_raw_parts(data, data_len);
@@ -297,13 +309,13 @@ mod engine {
 
     /// `S_LoadSound` — load (or return cached) the WAV for `s`.
     #[no_mangle]
-    pub unsafe extern "C" fn S_LoadSound(s: *mut SfxT) -> *mut c_void {
+    pub unsafe extern "C" fn S_LoadSound(s: *mut SfxT) -> *mut SfxCache {
         let s = &mut *s;
 
         // already in memory?
         let cached = Cache_Check(&mut s.cache);
         if !cached.is_null() {
-            return cached;
+            return cached as *mut SfxCache;
         }
 
         // build "sound/<name>" (bounded; the C uses an unchecked 256-byte buffer)
@@ -334,8 +346,22 @@ mod engine {
             return core::ptr::null_mut();
         }
 
+        // D-SND-1: reject unusable formats before they reach the resampler.
+        // rate<=0 divides by zero (stepscale 0 -> +inf outcount); a width
+        // other than 8/16-bit, or a negative sample count, corrupts the
+        // cache allocation. The C crashed or wrote past buffers on these;
+        // we skip the sound instead.
+        if info.rate <= 0 || (info.width != 1 && info.width != 2) || info.samples < 0 {
+            Con_Printf(b"S_LoadSound: %s has an unusable format\n\0".as_ptr() as *const c_char, s.name.as_ptr());
+            return core::ptr::null_mut();
+        }
+
         let speed = (*(*addr_of!(shm))).speed;
         let len = load_sound_len(info.samples, info.rate, speed, info.width, info.channels);
+        if len < 0 {
+            Con_Printf(b"S_LoadSound: %s is too large\n\0".as_ptr() as *const c_char, s.name.as_ptr());
+            return core::ptr::null_mut();
+        }
 
         let sc = Cache_Alloc(&mut s.cache, len + core::mem::size_of::<SfxCache>() as i32, s.name.as_ptr() as *const c_char);
         if sc.is_null() {
@@ -353,6 +379,7 @@ mod engine {
         let in_len = (filesize.max(0) as usize).saturating_sub(in_off);
         resample_into(scp, len, (*scp).speed, (*scp).width, data.add(in_off), in_len);
 
-        sc
+        // scp and sc are the same address; return the typed view.
+        scp
     }
 }

@@ -1324,6 +1324,10 @@ pub unsafe extern "C" fn M_Setup_Draw() {
 
 #[no_mangle]
 pub unsafe extern "C" fn M_Setup_Key(k: c_int) {
+    // Mirrors the C `for (;;)` fallthrough shape: every arm returns or breaks
+    // to the shared tail, so the loop body runs at most once (clippy
+    // never_loop flags it; keeping the C shape for line-by-line auditability).
+    #[allow(clippy::never_loop)]
     'forward: loop {
         match k {
             K_ESCAPE => M_Menu_MultiPlayer_f(),
@@ -1781,7 +1785,7 @@ pub unsafe extern "C" fn M_Options_Draw() {
     M_Print(16, 120, c"            Lookstrafe".as_ptr() as *mut c_char);
     M_DrawCheckbox(220, 120, (lookstrafe.value != 0.0) as c_int);
 
-    if vid_menudrawfn.is_some() {
+    if addr_of!(vid_menudrawfn).read().is_some() {
         M_Print(16, 128, c"         Video Options".as_ptr() as *mut c_char);
     }
 
@@ -1837,7 +1841,7 @@ pub unsafe extern "C" fn M_Options_Key(k: c_int) {
         _ => {}
     }
 
-    if options_cursor == 12 && vid_menudrawfn.is_none() {
+    if options_cursor == 12 && addr_of!(vid_menudrawfn).read().is_none() {
         if k == K_UPARROW {
             options_cursor = 11;
         } else {
@@ -2020,7 +2024,7 @@ pub unsafe extern "C" fn M_Menu_Video_f() {
 
 #[no_mangle]
 pub unsafe extern "C" fn M_Video_Draw() {
-    if let Some(f) = vid_menudrawfn {
+    if let Some(f) = addr_of!(vid_menudrawfn).read() {
         f();
     }
 }
@@ -2292,6 +2296,8 @@ pub unsafe extern "C" fn M_SerialConfig_Draw() {
 
 #[no_mangle]
 pub unsafe extern "C" fn M_SerialConfig_Key(key: c_int) {
+    // Mirrors the C `for (;;)` fallthrough shape (see M_Setup_Key).
+    #[allow(clippy::never_loop)]
     'forward: loop {
         match key {
             K_ESCAPE => M_Menu_Net_f(),
@@ -2800,6 +2806,10 @@ pub unsafe extern "C" fn M_LanConfig_Draw() {
 }
 
 #[no_mangle]
+// M_LanConfig_Key keeps the vanilla dead store `l = lanConfig_port;` in the
+// overflow branch (the C discards l there; lanConfig_port is intentionally
+// left unchanged for ports > 65535).
+#[allow(unused_assignments)]
 pub unsafe extern "C" fn M_LanConfig_Key(key: c_int) {
     let mut l: c_int;
 

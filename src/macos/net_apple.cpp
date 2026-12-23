@@ -96,6 +96,12 @@ struct Socket {
     struct qsockaddr    outboundPeer;   // address of outboundConn, for matching
     PeerConn            peers[MAX_PEERS_PER_SOCKET];
     int                 nextPeerSlot;   // FIFO eviction pointer
+    // D-NA-2: inbound peers adopted by UDP_OpenSocket's listener handler.
+    // They used to be started and then orphaned — no reference was kept, so
+    // socket close never cancelled them (leak) and their receive blocks kept
+    // a stale socket index that could feed a re-allocated slot.
+    nw_connection_t     adopted[MAX_PEERS_PER_SOCKET];
+    int                 adoptedCount;
     RecvQueue           rx;
 };
 
@@ -176,6 +182,7 @@ static nw_parameters_t MakeUDPParameters(void) {
 static void EnqueueRx(int sock, const byte *data, int len, const struct qsockaddr *from) {
     if (sock < 0 || sock >= MAX_CONNECTIONS) return;
     RecvQueue &q = g_sockets[sock].rx;
+    __sync_synchronize(); // acquire: never trust a stale `head` for the full check
     int next = (q.tail + 1) % RECV_QUEUE_SIZE;
     if (next == q.head) return;
 
@@ -188,6 +195,7 @@ static void EnqueueRx(int sock, const byte *data, int len, const struct qsockadd
 }
 
 static void PushPending(int sock) {
+    __sync_synchronize(); // acquire: never trust a stale `head` for the full check
     int next = (g_pending.tail + 1) % PENDING_QUEUE_SIZE;
     if (next == g_pending.head) return;
     g_pending.entries[g_pending.tail] = sock;
@@ -213,7 +221,10 @@ static void StartReceiveLoopOn(nw_connection_t conn, int sock) {
                 if (!EndpointToQSockaddr(remote, &from)) memset(&from, 0, sizeof(from));
 
                 EnqueueRx(sock, (const byte *)bytes, (int)size, &from);
-                (void)contiguous;
+                // D-NA-2: create-rule objects — the contiguous map and the
+                // copied endpoint were leaked once per received packet
+                if (contiguous) dispatch_release(contiguous);
+                if (remote)     nw_release(remote);
             }
             if (!error && !is_complete) {
                 StartReceiveLoopOn(conn, sock);
@@ -242,7 +253,10 @@ static nw_connection_t GetOrCreatePeerConn(int sock, const struct qsockaddr *add
         slot = s.nextPeerSlot;
         s.nextPeerSlot = (s.nextPeerSlot + 1) % MAX_PEERS_PER_SOCKET;
         if (s.peers[slot].conn) {
+            // D-NA-2: eviction used to cancel without releasing — the +1
+            // from nw_connection_create was leaked every eviction
             nw_connection_cancel(s.peers[slot].conn);
+            nw_release(s.peers[slot].conn);
             s.peers[slot].conn = nullptr;
         }
     }
@@ -252,6 +266,10 @@ static nw_connection_t GetOrCreatePeerConn(int sock, const struct qsockaddr *add
     nw_endpoint_t   ep     = nw_endpoint_create_host(host, port);
     nw_parameters_t params = MakeUDPParameters();
     nw_connection_t conn   = nw_connection_create(ep, params);
+    // D-NA-2: the connection retains its endpoint and parameters; the
+    // caller's create-rule references were never released (per-connect leak)
+    if (ep)     nw_release(ep);
+    if (params) nw_release(params);
     if (!conn) return nullptr;
 
     nw_connection_set_queue(conn, g_nwQueue);
@@ -279,16 +297,22 @@ extern "C" int UDP_Init(void) {
 extern "C" void UDP_Shutdown(void) {
     if (g_serverListener) {
         nw_listener_cancel(g_serverListener);
+        nw_release(g_serverListener); // D-NA-2: create-rule listener was leaked
         g_serverListener = nullptr;
     }
     for (int i = 0; i < MAX_CONNECTIONS; i++) {
         Socket &s = g_sockets[i];
-        if (s.listener)     { nw_listener_cancel(s.listener);     s.listener = nullptr; }
-        if (s.outboundConn) { nw_connection_cancel(s.outboundConn); s.outboundConn = nullptr; }
+        if (s.listener)     { nw_listener_cancel(s.listener);     nw_release(s.listener);     s.listener = nullptr; }
+        if (s.outboundConn) { nw_connection_cancel(s.outboundConn); nw_release(s.outboundConn); s.outboundConn = nullptr; }
         for (int p = 0; p < MAX_PEERS_PER_SOCKET; p++) {
-            if (s.peers[p].conn) { nw_connection_cancel(s.peers[p].conn); s.peers[p].conn = nullptr; }
+            if (s.peers[p].conn) { nw_connection_cancel(s.peers[p].conn); nw_release(s.peers[p].conn); s.peers[p].conn = nullptr; }
             s.peers[p].inUse = false;
         }
+        // D-NA-2: drain the inbound-adopted connections too
+        for (int a = 0; a < s.adoptedCount; a++) {
+            if (s.adopted[a]) { nw_connection_cancel(s.adopted[a]); nw_release(s.adopted[a]); s.adopted[a] = nullptr; }
+        }
+        s.adoptedCount = 0;
         s.allocated = false;
         s.rx.head = 0; s.rx.tail = 0;
     }
@@ -306,26 +330,44 @@ extern "C" void UDP_Listen(qboolean state) {
         nw_endpoint_t   local  = nw_endpoint_create_host("0.0.0.0", DEFAULT_PORT_STR);
         nw_parameters_set_local_endpoint(params, local);
 
-        g_serverListener = nw_listener_create(params);
-        nw_listener_set_new_connection_handler(g_serverListener, ^(nw_connection_t peer) {
+        nw_listener_t l = nw_listener_create(params);
+        // D-NA-2: the listener retains its parameters and local endpoint; the
+        // caller's create-rule references were never released
+        if (local)  nw_release(local);
+        if (params) nw_release(params);
+        if (!l) { Con_Printf("UDP_Listen: listener creation failed\n"); return; }
+
+        // D-NA-2: the handler owns its `peer` reference (adopt rule) — it is
+        // stored in the socket's outboundConn so close/shutdown cancels and
+        // releases it exactly once.
+        nw_listener_set_new_connection_handler(l, ^(nw_connection_t peer) {
             // Allocate a socket slot for this incoming peer so the engine
             // sees each client as its own socket ID.
             int idx = FindFreeSocket();
-            if (idx < 0) { nw_connection_cancel(peer); return; }
-            g_sockets[idx].allocated    = true;
-            g_sockets[idx].localPort    = DEFAULT_PORT;
-            g_sockets[idx].outboundConn = peer;
-            EndpointToQSockaddr(nw_connection_copy_endpoint(peer), &g_sockets[idx].outboundPeer);
+            if (idx < 0) { nw_connection_cancel(peer); nw_release(peer); return; }
+            Socket &s = g_sockets[idx];
+            s.allocated    = true;
+            s.localPort    = DEFAULT_PORT;
+            s.outboundConn = peer;
+            nw_endpoint_t remote = nw_connection_copy_endpoint(peer);
+            if (remote) {
+                EndpointToQSockaddr(remote, &s.outboundPeer);
+                nw_release(remote);
+            }
             nw_connection_set_queue(peer, g_nwQueue);
             nw_connection_start(peer);
             StartReceiveLoopOn(peer, idx);
+            // D-NA-2: `peer` is tracked via s.outboundConn alone — storing it
+            // in adopted[] too would double-release at teardown
             PushPending(idx);
         });
-        nw_listener_set_queue(g_serverListener, g_nwQueue);
-        nw_listener_start(g_serverListener);
+        nw_listener_set_queue(l, g_nwQueue);
+        nw_listener_start(l);
+        g_serverListener = l;
         Con_Printf("UDP_Listen: server listener on port %s\n", DEFAULT_PORT_STR);
     } else if (!state && g_serverListener) {
         nw_listener_cancel(g_serverListener);
+        nw_release(g_serverListener); // D-NA-2
         g_serverListener = nullptr;
         Con_Printf("UDP_Listen: server listener stopped\n");
     }
@@ -353,16 +395,42 @@ extern "C" int UDP_OpenSocket(int port) {
     nw_endpoint_t   local  = nw_endpoint_create_host("0.0.0.0", portStr);
     nw_parameters_set_local_endpoint(params, local);
 
-    s.listener = nw_listener_create(params);
-    nw_listener_set_new_connection_handler(s.listener, ^(nw_connection_t peer) {
+    nw_listener_t l = nw_listener_create(params);
+    // D-NA-2: the listener retains its parameters and local endpoint; the
+    // caller's create-rule references were never released
+    if (local)  nw_release(local);
+    if (params) nw_release(params);
+    if (!l) return -1;
+
+    // D-NA-2: the handler owns its `peer` reference (adopt rule). Track it
+    // in the socket's adopted[] table so socket close cancels + releases it
+    // exactly once, instead of orphaning a live connection whose receive
+    // block holds a stale socket index.
+    Socket *sp = &g_sockets[idx];
+    nw_listener_set_new_connection_handler(l, ^(nw_connection_t peer) {
         // Each inbound datagram from a distinct remote endpoint arrives
         // as a new connection on the listener. Route it into this socket.
+        // (The socket may have been closed + the slot reused since this
+        // handler was installed — `sp->listener != l` detects that.)
+        if (!sp->allocated || sp->listener != l) {
+            nw_connection_cancel(peer);
+            nw_release(peer);
+            return;
+        }
+        if (sp->adoptedCount < MAX_PEERS_PER_SOCKET) {
+            sp->adopted[sp->adoptedCount++] = peer;
+        } else {
+            nw_connection_cancel(peer);
+            nw_release(peer);
+            return;
+        }
         nw_connection_set_queue(peer, g_nwQueue);
         nw_connection_start(peer);
         StartReceiveLoopOn(peer, idx);
     });
-    nw_listener_set_queue(s.listener, g_nwQueue);
-    nw_listener_start(s.listener);
+    nw_listener_set_queue(l, g_nwQueue);
+    nw_listener_start(l);
+    s.listener = l;
 
     return idx;
 }
@@ -370,12 +438,18 @@ extern "C" int UDP_OpenSocket(int port) {
 extern "C" int UDP_CloseSocket(int sock) {
     if (sock < 0 || sock >= MAX_CONNECTIONS || !g_sockets[sock].allocated) return -1;
     Socket &s = g_sockets[sock];
-    if (s.listener)     { nw_listener_cancel(s.listener);     s.listener = nullptr; }
-    if (s.outboundConn) { nw_connection_cancel(s.outboundConn); s.outboundConn = nullptr; }
+    // D-NA-2: cancel + release every owned object — the create-rule
+    // references were dropped on the floor (leak) at close
+    if (s.listener)     { nw_listener_cancel(s.listener);     nw_release(s.listener);     s.listener = nullptr; }
+    if (s.outboundConn) { nw_connection_cancel(s.outboundConn); nw_release(s.outboundConn); s.outboundConn = nullptr; }
     for (int i = 0; i < MAX_PEERS_PER_SOCKET; i++) {
-        if (s.peers[i].conn) { nw_connection_cancel(s.peers[i].conn); s.peers[i].conn = nullptr; }
+        if (s.peers[i].conn) { nw_connection_cancel(s.peers[i].conn); nw_release(s.peers[i].conn); s.peers[i].conn = nullptr; }
         s.peers[i].inUse = false;
     }
+    for (int a = 0; a < s.adoptedCount; a++) {
+        if (s.adopted[a]) { nw_connection_cancel(s.adopted[a]); nw_release(s.adopted[a]); s.adopted[a] = nullptr; }
+    }
+    s.adoptedCount = 0;
     s.allocated = false;
     s.rx.head = 0; s.rx.tail = 0;
     return 0;
@@ -386,7 +460,10 @@ extern "C" int UDP_Connect(int sock, struct qsockaddr *addr) {
     Socket &s = g_sockets[sock];
 
     if (s.outboundConn) {
+        // D-NA-2: the replaced connection was cancelled without release —
+        // its create-rule reference leaked on every reconnect
         nw_connection_cancel(s.outboundConn);
+        nw_release(s.outboundConn);
         s.outboundConn = nullptr;
     }
 
@@ -395,8 +472,13 @@ extern "C" int UDP_Connect(int sock, struct qsockaddr *addr) {
     nw_endpoint_t   ep     = nw_endpoint_create_host(host, port);
     nw_parameters_t params = MakeUDPParameters();
     s.outboundConn = nw_connection_create(ep, params);
+    // D-NA-2: the connection retains its endpoint and parameters; the
+    // caller's create-rule references were never released
+    if (ep)     nw_release(ep);
+    if (params) nw_release(params);
     s.outboundPeer = *addr;
 
+    if (!s.outboundConn) return -1;
     nw_connection_set_queue(s.outboundConn, g_nwQueue);
     nw_connection_start(s.outboundConn);
     StartReceiveLoopOn(s.outboundConn, sock);
@@ -409,9 +491,10 @@ extern "C" int UDP_Connect(int sock, struct qsockaddr *addr) {
 
 extern "C" int UDP_CheckNewConnections(void) {
     if (g_pending.head == g_pending.tail) return -1;
+    __sync_synchronize(); // acquire: the entry must be visible before we read it
     int sock = g_pending.entries[g_pending.head];
-    __sync_synchronize();
     g_pending.head = (g_pending.head + 1) % PENDING_QUEUE_SIZE;
+    __sync_synchronize(); // release: slot reuse is visible after the read is done
     return sock;
 }
 
@@ -420,13 +503,19 @@ extern "C" int UDP_Read(int sock, byte *buf, int len, struct qsockaddr *addr) {
     RecvQueue &q = g_sockets[sock].rx;
     if (q.head == q.tail) return 0;
 
+    // D-NA-1 (weak-memory ordering): the acquire barrier must sit between the
+    // `tail` load and the packet-data read — the producer's release only
+    // guarantees the payload is visible AFTER we observe the new tail. The
+    // old code barriered after the memcpy, which races torn packets on
+    // Apple Silicon.
+    __sync_synchronize();
     int copyLen = q.packets[q.head].len;
     if (copyLen > len) copyLen = len;
     memcpy(buf, q.packets[q.head].data, copyLen);
     if (addr) *addr = q.packets[q.head].addr;
 
-    __sync_synchronize();
     q.head = (q.head + 1) % RECV_QUEUE_SIZE;
+    __sync_synchronize(); // release: slot reuse is visible after the read is done
     return copyLen;
 }
 
@@ -455,6 +544,11 @@ extern "C" int UDP_Write(int sock, byte *buf, int len, struct qsockaddr *addr) {
         ^(nw_error_t error) {
             if (error) Con_Printf("UDP_Write: send error\n");
         });
+    // D-NA-2: dispatch_data_create is create-rule — the caller's reference
+    // was leaked on every datagram send. The connection retains the data
+    // for the duration of the send, so releasing here is the documented
+    // pattern; the destructor block still frees sendBuf at refcount 0.
+    if (data) dispatch_release(data);
     return len;
 }
 

@@ -31,6 +31,7 @@ const MAX_OSPATH: usize = 1024;
 extern "C" {
     static mut cls: client_static_t;
     static mut cl: client_state_t;
+    fn Q_strncpy(dst: *mut c_char, src: *const c_char, count: c_int);
     static mut net_message: sizebuf_t;
     static host_framecount: c_int;
     static realtime: f64;
@@ -139,7 +140,13 @@ pub unsafe extern "C" fn CL_GetMessage() -> c_int {
         // huge size_t (the read came up short and playback stopped, but only
         // by accident). It is exactly the malicious-demo case this guard
         // exists for — reject it the same way as oversized.
-        if net_message.cursize > MAX_MSGLEN || net_message.cursize < 0 {
+        // D-DEMO-1 (audit fix): guard against the REAL buffer size. The port
+        // bumped MAX_MSGLEN to 32000 while net_message stays SZ_Alloc'd
+        // NET_MAXMESSAGE (8192); vanilla's guard constant (8000) sat BELOW
+        // its buffer (8192), so capping at maxsize restores the vanilla
+        // invariant — 32000 bytes poisoned the msg cursor 8KB past the end.
+        // See DEVIATIONS.md.
+        if net_message.cursize > net_message.maxsize || net_message.cursize < 0 {
             Sys_Error(c"Demo message > MAX_MSGLEN".as_ptr());
         }
         let r = fread(net_message.data as *mut c_void, net_message.cursize as usize, 1, df());
@@ -266,7 +273,10 @@ pub unsafe extern "C" fn CL_PlayDemo_f() {
 
     // open the demo file
     let mut name: [c_char; 256] = [0; 256];
-    strcpy(name.as_mut_ptr(), Cmd_Argv(1));
+    // D-DEMO-2 (audit fix): C strcpy'd the argument (<= 2047 bytes, also
+    // reachable remotely via svc_stufftext -> SRC_COMMAND) into name[256].
+    // Q_strncpy writes <= 256 bytes total. See DEVIATIONS.md.
+    Q_strncpy(name.as_mut_ptr(), Cmd_Argv(1), 255);
     COM_DefaultExtension(name.as_mut_ptr(), c".dem".as_ptr());
 
     Con_Printf(c"Playing demo from %s.\n".as_ptr(), name.as_ptr());
@@ -288,14 +298,27 @@ pub unsafe extern "C" fn CL_PlayDemo_f() {
         if ch == b'\n' as c_int {
             break;
         }
+        // D-DEMO-3 (audit fix): a demo truncated before the newline spun
+        // this loop on EOF forever (vanilla hangs identically). End
+        // playback gracefully instead. See DEVIATIONS.md.
+        if ch < 0 {
+            Con_Printf(c"Unexpected EOF reading forcetrack.\n".as_ptr());
+            CL_StopPlayback();
+            return;
+        }
         if ch == b'-' as c_int {
             neg = true;
         } else {
-            cls.forcetrack = cls.forcetrack * 10 + (ch - b'0' as c_int);
+            // C int arithmetic wraps; wrapping ops keep that shape in
+            // debug builds too (a 10+ digit track value would panic).
+            cls.forcetrack = cls
+                .forcetrack
+                .wrapping_mul(10)
+                .wrapping_add(ch - b'0' as c_int);
         }
     }
     if neg {
-        cls.forcetrack = -cls.forcetrack;
+        cls.forcetrack = cls.forcetrack.wrapping_neg();
     }
 }
 

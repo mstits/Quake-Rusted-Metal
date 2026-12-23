@@ -113,6 +113,17 @@ unsafe fn rd_f32(buf: &[u8], off: usize) -> f32 {
 }
 
 #[inline]
+/// D-MDL-3 (audit fix): lump-derived counts * element size are computed in
+/// usize and refused if they would wrap the i32 hunk allocation. A hostile
+/// BSP (~1.9GB+) previously wrapped the multiply, hunk'd a tiny buffer, and
+/// then the loader wrote the full count into it. See DEVIATIONS.md.
+fn hunk_count_bytes(count: usize, elem: usize) -> i32 {
+    match count.checked_mul(elem) {
+        Some(b) if b <= i32::MAX as usize => b as i32,
+        _ => panic!("Mod_Load: element count exceeds hunk range"),
+    }
+}
+
 unsafe fn hunk(size: i32) -> *mut u8 {
     Hunk_AllocName(size, core::ptr::addr_of!(LOADNAME) as *const c_char) as *mut u8
 }
@@ -216,8 +227,17 @@ pub unsafe fn load_sprite_model(mod_: *mut model_t, buf: &[u8]) {
     }
 
     let numframes = rd_i32(buf, 24);
+    // D-MDL-4 (audit fix): C trusted the header count; a hostile sprite with
+    // a huge or negative numframes wrapped the hunk size. Real sprites have a
+    // handful of frames; 65536 is a generous ceiling. See DEVIATIONS.md.
+    if numframes < 1 || numframes > 65536 {
+        Sys_Error(
+            b"Mod_LoadSpriteModel: invalid numframes %i\0".as_ptr() as *const c_char,
+            numframes,
+        );
+    }
     let size = size_of::<msprite_t>() as i32
-        + numframes.wrapping_sub(1) * size_of::<crate::ffi::mspriteframedesc_t>() as i32;
+        + (numframes - 1) * size_of::<crate::ffi::mspriteframedesc_t>() as i32;
     let psprite = hunk(size) as *mut msprite_t;
     (*mod_).cache.data = psprite as *mut c_void;
 
@@ -721,7 +741,7 @@ unsafe fn funny_if(cond: bool) {
 unsafe fn load_vertexes(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_VERTEX != 0);
     let count = l.1 / D_VERTEX;
-    let out = hunk((count * size_of::<mvertex_t>()) as i32) as *mut mvertex_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<mvertex_t>())) as *mut mvertex_t;
     (*m).vertexes = out;
     (*m).numvertexes = count as i32;
     for i in 0..count {
@@ -745,7 +765,7 @@ unsafe fn load_edges(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
 unsafe fn load_surfedges(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % 4 != 0);
     let count = l.1 / 4;
-    let out = hunk((count * 4) as i32) as *mut i32;
+    let out = hunk(hunk_count_bytes(count, 4)) as *mut i32;
     (*m).surfedges = out;
     (*m).numsurfedges = count as i32;
     for i in 0..count {
@@ -919,7 +939,7 @@ unsafe fn load_lump_bytes(buf: &[u8], l: (usize, usize), field: *mut *mut u8) {
 unsafe fn load_planes(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_PLANE != 0);
     let count = l.1 / D_PLANE;
-    let out = hunk((count * 2 * size_of::<mplane_t>()) as i32) as *mut mplane_t; // 2x like C
+    let out = hunk(hunk_count_bytes(count * 2, size_of::<mplane_t>())) as *mut mplane_t; // 2x like C
     (*m).planes = out;
     (*m).numplanes = count as i32;
     for i in 0..count {
@@ -942,7 +962,7 @@ unsafe fn load_planes(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
 unsafe fn load_texinfo(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_TEXINFO != 0);
     let count = l.1 / D_TEXINFO;
-    let out = hunk((count * size_of::<mtexinfo_t>()) as i32) as *mut mtexinfo_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<mtexinfo_t>())) as *mut mtexinfo_t;
     (*m).texinfo = out;
     (*m).numtexinfo = count as i32;
     for i in 0..count {
@@ -1021,10 +1041,62 @@ unsafe fn calc_surface_extents(m: *mut model_t, s: *mut msurface_t) {
     }
 }
 
+/// D-MDL-6: per-face load-time index validation, extracted for testability.
+/// Returns the Sys_Error message (NUL-terminated) for the first violated
+/// bound, or None when every file-supplied index in the face is in range.
+/// Checks: planenum/texinfo against the plane/texinfo arrays, the surfedge
+/// window against the surfedges array, every edge index against the edges
+/// array (with the negative-edge convention, i32::MIN negation done in i64),
+/// every edge's two vertex indices against the vertexes array, and lightofs
+/// (only the -1 sentinel may be negative — any other negative value wrapped
+/// to a huge usize offset below the lightdata block).
+unsafe fn face_indices_error(
+    m: *const model_t,
+    planenum: i32,
+    texnum: i32,
+    firstedge: i32,
+    numedges: i32,
+    lightofs: i32,
+) -> Option<&'static [u8]> {
+    if (planenum as i64) < 0
+        || (planenum as i64) >= (*m).numplanes as i64
+        || (texnum as i64) < 0
+        || (texnum as i64) >= (*m).numtexinfo as i64
+    {
+        return Some(b"Mod_LoadBSPModel: bad face plane/texinfo index\0");
+    }
+    let firstedge = firstedge as i64;
+    let nedges = numedges as i64;
+    if firstedge < 0 || firstedge + nedges > (*m).numsurfedges as i64 {
+        return Some(b"Mod_LoadBSPModel: bad face edge range\0");
+    }
+    for i in 0..nedges {
+        let e = *(*m).surfedges.add((firstedge + i) as usize) as i64;
+        // widen before negating: e == i32::MIN must not overflow
+        let ei = if e >= 0 { e } else { -e };
+        if ei >= (*m).numedges as i64 {
+            return Some(b"Mod_LoadBSPModel: bad face edge index\0");
+        }
+        let v0 = (*(*m).edges.add(ei as usize)).v[0] as i64;
+        let v1 = (*(*m).edges.add(ei as usize)).v[1] as i64;
+        if v0 < 0
+            || v0 >= (*m).numvertexes as i64
+            || v1 < 0
+            || v1 >= (*m).numvertexes as i64
+        {
+            return Some(b"Mod_LoadBSPModel: bad face vertex index\0");
+        }
+    }
+    if lightofs < -1 {
+        return Some(b"Mod_LoadBSPModel: bad face lightofs\0");
+    }
+    None
+}
+
 unsafe fn load_faces(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_FACE != 0);
     let count = l.1 / D_FACE;
-    let out = hunk((count * size_of::<msurface_t>()) as i32) as *mut msurface_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<msurface_t>())) as *mut msurface_t;
     (*m).surfaces = out;
     (*m).numsurfaces = count as i32;
     for sn in 0..count {
@@ -1038,13 +1110,29 @@ unsafe fn load_faces(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
         if side != 0 {
             (*s).flags |= SURF_PLANEBACK;
         }
+        // D-MDL-6: validate this face's indices before any deref. The
+        // file-driven planenum/texinfo/surfedge/edge/vertex indices used to be
+        // dereferenced right here — during load, BEFORE the full validator
+        // runs at the end of mod_load_bspmodel — so a hostile .bsp took a
+        // wild deref/SEGV inside load_faces. Clean Sys_Error instead;
+        // identical behavior for valid maps (same predicates, checked earlier).
+        let lightofs = rd_i32(buf, o + 16);
+        if let Some(w) = face_indices_error(
+            m,
+            planenum,
+            rd_i16(buf, o + 10),
+            (*s).firstedge,
+            (*s).numedges,
+            lightofs,
+        ) {
+            Sys_Error(w.as_ptr() as *const c_char);
+        }
         (*s).plane = (*m).planes.add(planenum as usize);
         (*s).texinfo = (*m).texinfo.add(rd_i16(buf, o + 10) as usize);
         calc_surface_extents(m, s);
         for i in 0..MAXLIGHTMAPS {
             (*s).styles[i] = buf[o + 12 + i];
         }
-        let lightofs = rd_i32(buf, o + 16);
         if lightofs == -1 {
             (*s).samples = core::ptr::null_mut();
         } else {
@@ -1087,7 +1175,7 @@ unsafe fn set_parent(node: *mut mnode_t, parent: *mut mnode_t) {
 unsafe fn load_nodes(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_NODE != 0);
     let count = l.1 / D_NODE;
-    let out = hunk((count * size_of::<mnode_t>()) as i32) as *mut mnode_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<mnode_t>())) as *mut mnode_t;
     (*m).nodes = out;
     (*m).numnodes = count as i32;
     for i in 0..count {
@@ -1111,7 +1199,8 @@ unsafe fn load_nodes(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
             };
         }
     }
-    set_parent((*m).nodes, core::ptr::null_mut());
+    // set_parent is deferred to after validate_bsp_refs (see mod_load_bspmodel):
+    // a hostile cyclic node tree would recurse forever here.
 }
 
 unsafe fn load_leafs(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
@@ -1126,7 +1215,7 @@ unsafe fn load_leafs(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
         Sys_Error(b"Mod_LoadLeafs: %i leafs exceeds MAX_MAP_LEAFS (8192)\0".as_ptr()
             as *const c_char, count as c_int);
     }
-    let out = hunk((count * size_of::<mleaf_t>()) as i32) as *mut mleaf_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<mleaf_t>())) as *mut mleaf_t;
     (*m).leafs = out;
     (*m).numleafs = count as i32;
     for i in 0..count {
@@ -1159,7 +1248,7 @@ unsafe fn load_leafs(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
 unsafe fn load_clipnodes(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_CLIPNODE != 0);
     let count = l.1 / D_CLIPNODE;
-    let out = hunk((count * size_of::<dclipnode_t>()) as i32) as *mut dclipnode_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<dclipnode_t>())) as *mut dclipnode_t;
     (*m).clipnodes = out;
     (*m).numclipnodes = count as i32;
 
@@ -1212,7 +1301,7 @@ unsafe fn make_hull0(m: *mut model_t) {
 unsafe fn load_marksurfaces(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % 2 != 0);
     let count = l.1 / 2;
-    let out = hunk((count * size_of::<*mut msurface_t>()) as i32) as *mut *mut msurface_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<*mut msurface_t>())) as *mut *mut msurface_t;
     (*m).marksurfaces = out;
     (*m).nummarksurfaces = count as i32;
     for i in 0..count {
@@ -1227,7 +1316,8 @@ unsafe fn load_marksurfaces(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
 unsafe fn load_submodels(buf: &[u8], m: *mut model_t, l: (usize, usize)) {
     funny_if(l.1 % D_MODEL != 0);
     let count = l.1 / D_MODEL;
-    let out = hunk((count * size_of::<crate::ffi::dmodel_t>()) as i32) as *mut crate::ffi::dmodel_t;
+    let out = hunk(hunk_count_bytes(count, size_of::<crate::ffi::dmodel_t>()))
+        as *mut crate::ffi::dmodel_t;
     (*m).submodels = out;
     (*m).numsubmodels = count as i32;
     for i in 0..count {
@@ -1292,6 +1382,22 @@ pub unsafe fn load_brush_model(mod_: *mut model_t, buf: &[u8]) {
 
     make_hull0(mod_);
 
+    // D-MDL-5 (audit fix): validate every BSP cross-reference before the tree
+    // is traversed. Vanilla trusted all of these; a hostile map could make
+    // rendering/collision walk far out of bounds (and make set_parent recurse
+    // forever). Refuse the map instead. Legit maps pass untouched.
+    // See DEVIATIONS.md.
+    if let Some((what, i)) = validate_bsp_refs(mod_) {
+        Sys_Error(
+            b"Mod_LoadBSPModel: corrupt %s reference %i\0".as_ptr() as *const c_char,
+            what.as_ptr() as *const c_char,
+            i,
+        );
+    }
+    if (*mod_).numnodes > 0 {
+        set_parent((*mod_).nodes, core::ptr::null_mut());
+    }
+
     (*mod_).numframes = 2;
     (*mod_).flags = 0;
 
@@ -1300,6 +1406,34 @@ pub unsafe fn load_brush_model(mod_: *mut model_t, buf: &[u8]) {
     let numsubmodels = (*mod_).numsubmodels;
     for i in 0..numsubmodels {
         let bm = (*mod_).submodels.add(i as usize);
+        // D-MDL-5: per-submodel header references are attacker-controlled
+        // header data too — check the face range and hull headnodes before
+        // they are copied into the hulls.
+        if (*bm).firstface < 0
+            || (*bm).numfaces < 0
+            || ((*bm).firstface as i64 + (*bm).numfaces as i64) > (*mod_).numsurfaces as i64
+        {
+            Sys_Error(
+                b"Mod_LoadBSPModel: corrupt submodel face range\0".as_ptr() as *const c_char,
+            );
+        }
+        for j in 0..MAX_MAP_HULLS {
+            let hn = (*bm).headnode[j];
+            // hull[0] indexes the nodes array (make_hull0), hulls 1..3 the
+            // clipnodes. -1 is tolerated as an empty hull.
+            let bound = if j == 0 {
+                (*mod_).numnodes
+            } else {
+                (*mod_).numclipnodes
+            };
+            if hn != -1 && (hn < 0 || hn >= bound) {
+                Sys_Error(
+                    b"Mod_LoadBSPModel: corrupt hull %i headnode %i\0".as_ptr() as *const c_char,
+                    j,
+                    hn,
+                );
+            }
+        }
         (*mod_).hulls[0].firstclipnode = (*bm).headnode[0];
         for j in 1..MAX_MAP_HULLS {
             (*mod_).hulls[j].firstclipnode = (*bm).headnode[j];
@@ -1310,7 +1444,20 @@ pub unsafe fn load_brush_model(mod_: *mut model_t, buf: &[u8]) {
         (*mod_).maxs = (*bm).maxs;
         (*mod_).mins = (*bm).mins;
         (*mod_).radius = radius_from_bounds(&(*mod_).mins, &(*mod_).maxs);
-        (*mod_).numleafs = (*bm).visleafs;
+        // D-MDL-1 (audit fix, critical): load_leafs refuses maps with more
+        // than 8192 leafs, but the per-submodel visleafs field bypassed that
+        // guard and Mod_DecompressVis sizes its row from numleafs — a hostile
+        // header value overflowed the 1024-byte static. Clamp to the same
+        // bound and refuse negatives. Legit maps are unaffected.
+        // See DEVIATIONS.md.
+        let visleafs = (*bm).visleafs;
+        (*mod_).numleafs = if visleafs < 0 {
+            0
+        } else if visleafs > 8192 {
+            8192
+        } else {
+            visleafs
+        };
 
         if i < numsubmodels - 1 {
             // sprintf(name, "*%i", i+1); loadmodel = Mod_FindName(name); *loadmodel = *mod; ...
@@ -1394,7 +1541,17 @@ unsafe fn mod_decompress_vis(inp: *mut u8, model: *mut model_t) -> *mut u8 {
     }
 
     let mut inp = inp;
+    // D-MDL-2 (audit fix): C wrote past the static row buffer when a hostile
+    // PVS stream contained a long zero-run near the end (the overflow check
+    // ran only AFTER each run) and when row itself was oversized (closed by
+    // the D-MDL-1 visleafs clamp). Cap every write at the row end; excess
+    // bytes are dropped — PVS output for legit maps is unchanged.
+    // See DEVIATIONS.md.
+    let row_end = dec.add(row as usize); // row <= NOVIS_BYTES after D-MDL-1
     loop {
+        if (out as usize - dec as usize) >= row as usize {
+            break;
+        }
         if *inp != 0 {
             *out = *inp;
             out = out.add(1);
@@ -1408,6 +1565,9 @@ unsafe fn mod_decompress_vis(inp: *mut u8, model: *mut model_t) -> *mut u8 {
         let mut c = *inp.add(1) as i32;
         inp = inp.add(2);
         while c != 0 {
+            if out == row_end {
+                break;
+            }
             *out = 0;
             out = out.add(1);
             c -= 1;
@@ -1671,5 +1831,405 @@ pub mod exports {
     pub unsafe extern "C" fn Mod_LoadBrushModel(mod_: *mut model_t, buffer: *mut c_void) {
         let buf = core::slice::from_raw_parts(buffer as *const u8, com_filesize() as usize);
         load_brush_model(mod_, buf);
+    }
+}
+
+/// D-MDL-5 (audit fix): BSP cross-reference validation, run once at the end
+/// of load_brush_model before the tree is traversed. Vanilla trusted every
+/// one of these references; a hostile map could make rendering/collision
+/// walk far out of bounds or make set_parent recurse forever. Returns
+/// `Some((what, index))` for the first violation, `None` when clean, so the
+/// caller can `Sys_Error` and unit tests can drive it directly.
+/// See DEVIATIONS.md.
+unsafe fn validate_bsp_refs(m: *mut model_t) -> Option<(&'static [u8], i32)> {
+    let nodes = (*m).nodes;
+    let numnodes = (*m).numnodes as usize;
+    let leafs = (*m).leafs;
+    let numleafs = (*m).numleafs as usize;
+
+    if numnodes > 0 {
+        let n_base = nodes as usize;
+        let n_end = n_base + numnodes * size_of::<mnode_t>();
+        let l_base = leafs as usize;
+        let l_end = l_base + numleafs * size_of::<mleaf_t>();
+        // DFS from the root with a visited set: catches out-of-bounds children
+        // AND cycles (which would hang set_parent / hull traversal forever).
+        let mut visited = vec![0u8; numnodes];
+        let mut stack: Vec<i32> = vec![0];
+        while let Some(idx) = stack.pop() {
+            if idx < 0 || idx as usize >= numnodes {
+                return Some((b"node index\0", idx));
+            }
+            if visited[idx as usize] != 0 {
+                return Some((b"node tree revisit\0", idx));
+            }
+            visited[idx as usize] = 1;
+            let n = nodes.add(idx as usize);
+            let p = (*n).plane as usize;
+            if !(p >= (*m).planes as usize
+                && p < (*m).planes as usize + (*m).numplanes as usize * size_of::<mplane_t>())
+            {
+                return Some((b"node plane\0", idx));
+            }
+            let fs = (*n).firstsurface as i64;
+            if fs + (*n).numsurfaces as i64 > (*m).numsurfaces as i64 {
+                return Some((b"node surface range\0", idx));
+            }
+            for j in 0..2 {
+                let c = (*n).children[j] as usize;
+                if c >= n_base && c < n_end {
+                    stack.push(((c - n_base) / size_of::<mnode_t>()) as i32);
+                } else if c >= l_base && c < l_end {
+                    // leaf child: terminal, membership is the check
+                } else {
+                    return Some((b"node child\0", idx * 2 + j as i32));
+                }
+            }
+        }
+    }
+
+    // edges -> vertexes
+    for i in 0..(*m).numedges as usize {
+        let ed = (*m).edges.add(i);
+        for k in 0..2 {
+            if (*ed).v[k] as usize >= (*m).numvertexes as usize {
+                return Some((b"edge vertex\0", (*ed).v[k] as i32));
+            }
+        }
+    }
+
+    // surfaces -> planes, texinfo, surfedges
+    for i in 0..(*m).numsurfaces as usize {
+        let s = (*m).surfaces.add(i);
+        let p = (*s).plane as usize;
+        if !(p >= (*m).planes as usize
+            && p < (*m).planes as usize + (*m).numplanes as usize * size_of::<mplane_t>())
+        {
+            return Some((b"surface plane\0", i as i32));
+        }
+        let t = (*s).texinfo as usize;
+        if !(t >= (*m).texinfo as usize
+            && t < (*m).texinfo as usize + (*m).numtexinfo as usize * size_of::<mtexinfo_t>())
+        {
+            return Some((b"surface texinfo\0", i as i32));
+        }
+        let fe = (*s).firstedge;
+        let ne = (*s).numedges;
+        if fe < 0 || ne < 0 || fe as i64 + ne as i64 > (*m).numsurfedges as i64 {
+            return Some((b"surface edge range\0", i as i32));
+        }
+        for k in 0..ne {
+            let e = *(*m).surfedges.add((fe + k) as usize);
+            if e < 0 {
+                if -e > (*m).numedges {
+                    return Some((b"surfedge index\0", e));
+                }
+            } else if e >= (*m).numedges {
+                return Some((b"surfedge index\0", e));
+            }
+        }
+    }
+
+    // leafs -> marksurfaces, visdata
+    let ms_base = (*m).marksurfaces as usize;
+    let ms_end = ms_base + (*m).nummarksurfaces as usize * size_of::<*mut msurface_t>();
+    for i in 0..numleafs {
+        let lf = leafs.add(i);
+        let fm = (*lf).firstmarksurface as usize;
+        let nm = (*lf).nummarksurfaces;
+        if nm < 0
+            || fm < ms_base
+            || fm as i64 + nm as i64 * size_of::<*mut msurface_t>() as i64 > ms_end as i64
+        {
+            return Some((b"leaf marksurface range\0", i as i32));
+        }
+        let cv = (*lf).compressed_vis;
+        if !cv.is_null() && (cv as usize) < (*m).visdata as usize {
+            return Some((b"leaf visdata\0", i as i32));
+        }
+    }
+
+    // marksurfaces -> surfaces
+    for i in 0..(*m).nummarksurfaces as usize {
+        let ms = *(*m).marksurfaces.add(i) as usize;
+        if !(ms >= (*m).surfaces as usize
+            && ms < (*m).surfaces as usize + (*m).numsurfaces as usize * size_of::<msurface_t>())
+        {
+            return Some((b"marksurface\0", i as i32));
+        }
+    }
+
+    // clipnodes -> planes (negative children are contents values, not indices)
+    for i in 0..(*m).numclipnodes as usize {
+        let cn = (*m).clipnodes.add(i);
+        if (*cn).planenum as usize >= (*m).numplanes as usize {
+            return Some((b"clipnode plane\0", i as i32));
+        }
+        for j in 0..2 {
+            let c = (*cn).children[j] as i32;
+            if c >= 0 && c >= (*m).numclipnodes {
+                return Some((b"clipnode child\0", c));
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(all(test, feature = "engine"))]
+mod hostile_bsp_tests {
+    use super::*;
+
+    fn clean_model(
+        nodes: &mut [mnode_t],
+        leafs: &mut [mleaf_t],
+        planes: &mut [mplane_t],
+    ) -> model_t {
+        let mut m: model_t = unsafe { core::mem::zeroed() };
+        m.nodes = nodes.as_mut_ptr();
+        m.numnodes = nodes.len() as i32;
+        m.leafs = leafs.as_mut_ptr();
+        m.numleafs = leafs.len() as i32;
+        m.planes = planes.as_mut_ptr();
+        m.numplanes = planes.len() as i32;
+        m.visdata = [0u8; 16].as_mut_ptr();
+        m
+    }
+
+    #[test]
+    fn clean_minimal_tree_passes() {
+        let mut nodes = [unsafe { core::mem::zeroed::<mnode_t>() }];
+        let mut leafs = [
+            unsafe { core::mem::zeroed::<mleaf_t>() },
+            unsafe { core::mem::zeroed::<mleaf_t>() },
+        ];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        nodes[0].plane = planes.as_mut_ptr();
+        nodes[0].children[0] = leafs.as_mut_ptr() as *mut mnode_t;
+        nodes[0].children[1] = (&mut leafs[1] as *mut mleaf_t) as *mut mnode_t;
+        let mut m = clean_model(&mut nodes, &mut leafs, &mut planes);
+        assert!(unsafe { validate_bsp_refs(&mut m) }.is_none());
+    }
+
+    #[test]
+    fn node_child_oob_detected() {
+        let mut nodes = [unsafe { core::mem::zeroed::<mnode_t>() }];
+        let mut leafs = [unsafe { core::mem::zeroed::<mleaf_t>() }];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        nodes[0].plane = planes.as_mut_ptr();
+        // wild child far past the leaf array (safe arithmetic, still OOB)
+        let wild = (leafs.as_ptr() as usize) + 32767 * size_of::<mleaf_t>();
+        nodes[0].children[0] = wild as *mut mnode_t;
+        let mut m = clean_model(&mut nodes, &mut leafs, &mut planes);
+        let v = unsafe { validate_bsp_refs(&mut m) };
+        assert!(matches!(v, Some((w, _)) if w.starts_with(b"node child")));
+    }
+
+    #[test]
+    fn node_cycle_detected() {
+        let mut nodes = [
+            unsafe { core::mem::zeroed::<mnode_t>() },
+            unsafe { core::mem::zeroed::<mnode_t>() },
+        ];
+        let mut leafs = [unsafe { core::mem::zeroed::<mleaf_t>() }];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        for n in nodes.iter_mut() {
+            n.plane = planes.as_mut_ptr();
+        }
+        nodes[0].children[0] = &mut nodes[1] as *mut mnode_t;
+        nodes[0].children[1] = leafs.as_mut_ptr() as *mut mnode_t;
+        nodes[1].children[0] = nodes.as_mut_ptr(); // cycle back to root
+        nodes[1].children[1] = leafs.as_mut_ptr() as *mut mnode_t;
+        let mut m = clean_model(&mut nodes, &mut leafs, &mut planes);
+        let v = unsafe { validate_bsp_refs(&mut m) };
+        assert!(matches!(v, Some((w, _)) if w.starts_with(b"node tree revisit")));
+    }
+
+    #[test]
+    fn surface_texinfo_oob_detected() {
+        let mut surfaces = [unsafe { core::mem::zeroed::<msurface_t>() }];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut m: model_t = unsafe { core::mem::zeroed() };
+        m.planes = planes.as_mut_ptr();
+        m.numplanes = 1;
+        m.surfaces = surfaces.as_mut_ptr();
+        m.numsurfaces = 1;
+        surfaces[0].plane = planes.as_mut_ptr();
+        surfaces[0].texinfo = 0x1 as *mut mtexinfo_t; // wild
+        let v = unsafe { validate_bsp_refs(&mut m) };
+        assert!(matches!(v, Some((w, _)) if w.starts_with(b"surface texinfo")));
+    }
+
+    #[test]
+    fn surfedge_index_oob_detected() {
+        let mut surfaces = [unsafe { core::mem::zeroed::<msurface_t>() }];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        let mut surfedges = [7i32]; // points past the (empty) edges array
+        let mut m: model_t = unsafe { core::mem::zeroed() };
+        m.planes = planes.as_mut_ptr();
+        m.numplanes = 1;
+        m.texinfo = texinfo.as_mut_ptr();
+        m.numtexinfo = 1;
+        m.surfaces = surfaces.as_mut_ptr();
+        m.numsurfaces = 1;
+        m.surfedges = surfedges.as_mut_ptr();
+        m.numsurfedges = 1;
+        m.numedges = 0;
+        surfaces[0].plane = planes.as_mut_ptr();
+        surfaces[0].texinfo = texinfo.as_mut_ptr();
+        surfaces[0].firstedge = 0;
+        surfaces[0].numedges = 1;
+        let v = unsafe { validate_bsp_refs(&mut m) };
+        assert!(matches!(v, Some((w, _)) if w.starts_with(b"surfedge index")));
+    }
+
+    #[test]
+    fn clipnode_child_oob_detected() {
+        let mut clipnodes = [unsafe { core::mem::zeroed::<dclipnode_t>() }];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut m: model_t = unsafe { core::mem::zeroed() };
+        m.planes = planes.as_mut_ptr();
+        m.numplanes = 1;
+        m.clipnodes = clipnodes.as_mut_ptr();
+        m.numclipnodes = 1;
+        clipnodes[0].planenum = 0;
+        clipnodes[0].children[0] = 5; // >= numclipnodes (1)
+        clipnodes[0].children[1] = -1; // contents value: fine
+        let v = unsafe { validate_bsp_refs(&mut m) };
+        assert!(matches!(v, Some((w, _)) if w.starts_with(b"clipnode child")));
+    }
+
+    #[test]
+    fn leaf_marksurface_range_oob_detected() {
+        let mut leafs = [unsafe { core::mem::zeroed::<mleaf_t>() }];
+        let mut surfaces = [unsafe { core::mem::zeroed::<msurface_t>() }];
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        let mut marks = [surfaces.as_mut_ptr()];
+        let mut m: model_t = unsafe { core::mem::zeroed() };
+        m.planes = planes.as_mut_ptr();
+        m.numplanes = 1;
+        m.texinfo = texinfo.as_mut_ptr();
+        m.numtexinfo = 1;
+        m.surfaces = surfaces.as_mut_ptr();
+        m.numsurfaces = 1;
+        surfaces[0].plane = planes.as_mut_ptr();
+        surfaces[0].texinfo = texinfo.as_mut_ptr();
+        m.marksurfaces = marks.as_mut_ptr();
+        m.nummarksurfaces = 1;
+        m.leafs = leafs.as_mut_ptr();
+        m.numleafs = 1;
+        // count 5 walks past the 1-entry marksurfaces array
+        leafs[0].firstmarksurface = marks.as_mut_ptr();
+        leafs[0].nummarksurfaces = 5;
+        let v = unsafe { validate_bsp_refs(&mut m) };
+        assert!(matches!(v, Some((w, _)) if w.starts_with(b"leaf marksurface range")));
+    }
+
+    // D-MDL-6: per-face load-time validation (face_indices_error). These
+    // exercise the checks that now run BEFORE any deref during load_faces.
+    fn face_model(
+        planes: &mut [mplane_t],
+        texinfo: &mut [mtexinfo_t],
+        surfedges: &mut [i32],
+        edges: &mut [medge_t],
+        numvertexes: i32,
+    ) -> model_t {
+        let mut m: model_t = unsafe { core::mem::zeroed() };
+        m.planes = planes.as_mut_ptr();
+        m.numplanes = planes.len() as i32;
+        m.texinfo = texinfo.as_mut_ptr();
+        m.numtexinfo = texinfo.len() as i32;
+        m.surfedges = surfedges.as_mut_ptr();
+        m.numsurfedges = surfedges.len() as i32;
+        m.edges = edges.as_mut_ptr();
+        m.numedges = edges.len() as i32;
+        m.numvertexes = numvertexes;
+        m
+    }
+
+    #[test]
+    fn face_indices_valid_case_passes() {
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        // -1 = "edge 1 reversed", so the edges array needs two entries
+        let mut surfedges = [0i32, -1];
+        let mut edges = [
+            unsafe { core::mem::zeroed::<medge_t>() },
+            unsafe { core::mem::zeroed::<medge_t>() },
+        ];
+        edges[0].v[0] = 0;
+        edges[0].v[1] = 1;
+        let m = face_model(&mut planes, &mut texinfo, &mut surfedges, &mut edges, 2);
+        assert!(unsafe { face_indices_error(&m, 0, 0, 0, 2, -1) }.is_none());
+        // -1 is the only legal negative lightofs; a non-negative one is fine
+        assert!(unsafe { face_indices_error(&m, 0, 0, 0, 2, 0) }.is_none());
+    }
+
+    #[test]
+    fn face_bad_planenum_detected() {
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        let mut surfedges = [0i32];
+        let mut edges = [unsafe { core::mem::zeroed::<medge_t>() }];
+        let m = face_model(&mut planes, &mut texinfo, &mut surfedges, &mut edges, 2);
+        let e = unsafe { face_indices_error(&m, 1, 0, 0, 1, -1) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face plane")));
+        let e = unsafe { face_indices_error(&m, 0, 1, 0, 1, -1) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face plane")));
+    }
+
+    #[test]
+    fn face_bad_edge_range_detected() {
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        let mut surfedges = [0i32];
+        let mut edges = [unsafe { core::mem::zeroed::<medge_t>() }];
+        let m = face_model(&mut planes, &mut texinfo, &mut surfedges, &mut edges, 2);
+        // 2 edges starting at 0 walks past the 1-entry surfedges array
+        let e = unsafe { face_indices_error(&m, 0, 0, 0, 2, -1) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face edge range")));
+    }
+
+    #[test]
+    fn face_bad_edge_index_and_imin_detected() {
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        // a plain OOB edge index and the i32::MIN negation case
+        let mut surfedges = [7i32];
+        let mut edges = [unsafe { core::mem::zeroed::<medge_t>() }];
+        let m = face_model(&mut planes, &mut texinfo, &mut surfedges, &mut edges, 2);
+        let e = unsafe { face_indices_error(&m, 0, 0, 0, 1, -1) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face edge index")));
+        surfedges[0] = i32::MIN;
+        let e = unsafe { face_indices_error(&m, 0, 0, 0, 1, -1) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face edge index")));
+    }
+
+    #[test]
+    fn face_bad_vertex_index_detected() {
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        let mut surfedges = [0i32];
+        let mut edges = [unsafe { core::mem::zeroed::<medge_t>() }];
+        edges[0].v[0] = 0;
+        edges[0].v[1] = 9; // >= numvertexes (2)
+        let m = face_model(&mut planes, &mut texinfo, &mut surfedges, &mut edges, 2);
+        let e = unsafe { face_indices_error(&m, 0, 0, 0, 1, -1) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face vertex index")));
+    }
+
+    #[test]
+    fn face_bad_lightofs_detected() {
+        let mut planes = [unsafe { core::mem::zeroed::<mplane_t>() }];
+        let mut texinfo = [unsafe { core::mem::zeroed::<mtexinfo_t>() }];
+        let mut surfedges = [0i32];
+        let mut edges = [unsafe { core::mem::zeroed::<medge_t>() }];
+        edges[0].v[0] = 0;
+        edges[0].v[1] = 1;
+        let m = face_model(&mut planes, &mut texinfo, &mut surfedges, &mut edges, 2);
+        let e = unsafe { face_indices_error(&m, 0, 0, 0, 1, -5) };
+        assert!(matches!(e, Some(w) if w.starts_with(b"Mod_LoadBSPModel: bad face lightofs")));
     }
 }

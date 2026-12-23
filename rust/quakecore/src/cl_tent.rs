@@ -249,7 +249,14 @@ pub unsafe extern "C" fn CL_ParseTEnt() {
             explosion_dlight(pos.as_ptr());
             S_StartSound(-1, 0, cl_sfx_r_exp3, pos.as_ptr() as *mut f32, 1.0, 1.0);
         }
-        _ => Sys_Error(c"CL_ParseTEnt: bad type".as_ptr()),
+        _ => {
+            // D-CL-11 (audit fix): C Sys_Error'd on an unknown temp-entity
+            // type (one-packet kill). Warn and return; the remainder of this
+            // packet can no longer be interpreted (payload length unknown),
+            // so parsing degrades until the next message — every parse path
+            // is bounds-checked now. See DEVIATIONS.md.
+            Con_Printf(c"CL_ParseTEnt: unknown type %i\n".as_ptr(), typ);
+        }
     }
 }
 

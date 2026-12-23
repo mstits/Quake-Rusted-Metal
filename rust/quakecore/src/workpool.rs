@@ -10,8 +10,8 @@
 //! for exactly as long as the workers use it — the same guarantee a scoped
 //! thread gives, done by hand.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::available_parallelism;
 
 /// Batch size a worker grabs at a time. Small enough that slow (E-)cores take
@@ -40,6 +40,13 @@ struct Shared {
     cursor: AtomicUsize, // dynamic work cursor for the current job
     ready: Condvar,      // dispatcher -> workers: a new job is published
     done: Condvar,       // workers -> dispatcher: remaining hit 0
+    panicked: AtomicBool, // a worker caught a panic during the current job
+}
+
+fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    // Poison-tolerant: the panic is handled at the dispatcher via `panicked`,
+    // so a poisoned lock must not kill a worker (that would hang the pool).
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static POOL: OnceLock<&'static Shared> = OnceLock::new();
@@ -53,6 +60,7 @@ fn shared() -> &'static Shared {
             cursor: AtomicUsize::new(0),
             ready: Condvar::new(),
             done: Condvar::new(),
+            panicked: AtomicBool::new(false),
         }));
         for w in 0..workers {
             std::thread::Builder::new()
@@ -68,9 +76,9 @@ fn worker(s: &'static Shared, _w: usize) {
     let mut last_gen = 0u64;
     loop {
         let (data, run, end) = {
-            let mut g = s.inner.lock().unwrap();
+            let mut g = lock(&s.inner);
             while g.generation == last_gen {
-                g = s.ready.wait(g).unwrap(); // predicate guards spurious/early wakeups
+                g = s.ready.wait(g).unwrap_or_else(|e| e.into_inner()); // predicate guards spurious/early wakeups
             }
             last_gen = g.generation;
             let job = g.job.as_ref().unwrap();
@@ -83,9 +91,19 @@ fn worker(s: &'static Shared, _w: usize) {
                 break;
             }
             let hi = (base + BATCH).min(end);
-            unsafe { run(data, base, hi) };
+            // D-WP-1: a panicking task used to kill the worker thread, which
+            // then never decremented `remaining` — the dispatcher hung
+            // forever. Catch, keep draining, and re-raise on the dispatcher
+            // instead (D-WP-1 in DEVIATIONS.md).
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                run(data, base, hi)
+            }))
+            .is_err()
+            {
+                s.panicked.store(true, Ordering::Release);
+            }
         }
-        let mut g = s.inner.lock().unwrap();
+        let mut g = lock(&s.inner);
         g.remaining -= 1;
         if g.remaining == 0 {
             s.done.notify_one();
@@ -112,17 +130,56 @@ pub fn for_each<F: Fn(usize) + Sync>(start: usize, end: usize, f: F) {
     let run: unsafe fn(*const (), usize, usize) = trampoline::<F>;
 
     {
-        let mut g = s.inner.lock().unwrap();
+        let mut g = lock(&s.inner);
         s.cursor.store(start, Ordering::Relaxed); // visible to workers via the lock release
+        s.panicked.store(false, Ordering::Release); // fresh job, fresh panic state
         g.job = Some(Job { data, run, end });
         g.generation = g.generation.wrapping_add(1);
         g.remaining = s.workers;
     }
     s.ready.notify_all();
 
-    let mut g = s.inner.lock().unwrap();
+    let mut g = lock(&s.inner);
     while g.remaining != 0 {
-        g = s.done.wait(g).unwrap();
+        g = s.done.wait(g).unwrap_or_else(|e| e.into_inner());
     }
     g.job = None; // drop the now-dangling pointer to `f` before `f` is dropped
+    if s.panicked.swap(false, Ordering::AcqRel) {
+        // Re-raise on the caller thread so the panic is not swallowed (and
+        // surfaces in panic=abort builds as a hard, honest crash).
+        panic!("a sim-pool worker panicked during for_each");
+    }
+}
+
+#[cfg(all(test, feature = "engine"))]
+mod hostile_workpool_tests {
+    use super::for_each;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// D-WP-1: a panicking task used to kill the worker thread, which never
+    /// decremented `remaining` — the dispatcher hung forever. Now the panic
+    /// is caught in the worker, the job drains, and the dispatcher re-raises
+    /// it; the pool must stay usable afterwards.
+    #[test]
+    fn panicking_task_propagates_and_pool_survives() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for_each(0, 4096, |i| {
+                if i == 999 {
+                    panic!("workpool panic probe");
+                }
+            });
+        }));
+        assert!(
+            result.is_err(),
+            "the dispatcher must re-raise the worker panic"
+        );
+
+        // The pool must still be fully usable: every worker drained, the
+        // next job completes and produces the right sum.
+        let sum = AtomicUsize::new(0);
+        for_each(0, 1024, |i| {
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 1023 * 1024 / 2);
+    }
 }
