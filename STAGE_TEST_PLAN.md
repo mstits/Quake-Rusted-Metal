@@ -12,10 +12,14 @@ PR #1 using the section numbers.
 ```
 
 Expect: `build/Quake.app` produced, no compile errors, and the Metal shader
-stage completing (`quake_rt.metallib` linked from `.air` files). The CI
-workflow (`.github/workflows/ci.yml`, macOS M1 runner) runs exactly this plus
-the Rust gates — if CI is green, step 1 and 2 are already verified and you can
-skip to runtime checks.
+stage completing (`quake_rt.metallib` linked from `.air` files). The CI workflow (`.github/workflows/ci.yml`, macOS M1 runner) runs this build
+on every push — but macOS runners are currently refused on the repo owner's
+GitHub account (billing settings), so until that is flipped the CI job shows
+as a skipped/error mark and steps 1-2 must be run by hand on this machine.
+The Rust gates alone do NOT run in CI today: a Linux runner cannot compile
+`quakecore` (its bindgen layer emits a different type set under Linux
+libclang, and the layout-assert battery pins the Apple ABI), so the gates
+stay Apple-only — exactly like the difftest oracle.
 
 ## 2. Rust gates (belt-and-suspenders; identical to CI)
 
