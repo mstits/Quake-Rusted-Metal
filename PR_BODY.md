@@ -30,3 +30,9 @@ Branch: `audit-fixes-dharness1-5` at commit 264cfa73bbbd469e4202b32377b73a95af62
 - HUNK_LOCK serializes the difftest suites with C statics; do not parallelize test binaries.
 - Known-unverified-on-this-machine list: live hostile-server desync replay (D-CL-12..17 are compile+parity verified only), S_LoadSound return-type change runtime behavior (CoreAudio), D-NA-2/D-CA-1 runtime behavior.
 - Ledger: 102 entries at the audit notes file; DEVIATIONS.md is the behavior register; AUDIT_REPORT.md is the finding inventory.
+
+## Performance: workpool adaptive grab (measured on this machine)
+
+- MET: The sim-pool grab size is now sized once per job (span/(workers×4), clamped [32, 1024]) instead of a flat 256. The engine's real per-frame parallel pass is at most MAX_EDICTS = 2048 items, where a flat 256-grab fed only 8 of 18 workers: a 2048-item job measured 1.08 ms → 0.57–0.59 ms (1.8–1.9× faster), interleaved A/B via `bench/src/bin/scale_probe.rs`, observed post-change with gates re-run (lib 50/50 incl. the D-WP-1 hostile workpool test, workspace 133/0).
+- MET: Bench scale unaffected-to-better: entity_bench SoA 249.4 (flat 256) → 247–258 M/s; the 1024 ceiling is the measured bench optimum (flat 256 vs 1024 A/B 4/4 rounds before the redesign).
+- NOT MET (measured, not taken): `-C target-cpu=apple-m1` gave +1.3% on trace_bench only (3/3 interleaved rounds), SoA neutral — sub-noise on one of two benches; recorded in the ledger as an optional lever. The GPU-side levers (MetalFX internal render scale, SVGF mode 2, half-res secondary rays, threadgroup shape, BLAS refit) need the compile+test machine.

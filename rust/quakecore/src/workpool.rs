@@ -14,15 +14,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::available_parallelism;
 
-/// Batch size a worker grabs at a time. Small enough that slow (E-)cores take
-/// proportionally fewer batches — dynamic load balancing, no static-chunk
-/// stragglers — large enough that the atomic per batch is negligible.
-const BATCH: usize = 256;
+/// Batch-size clamp for the dynamic grab: the floor keeps every worker fed on
+/// the engine's real per-frame passes (the parallel-safe set is at most
+/// MAX_EDICTS = 2048 items, so a 256-grab would leave ~10 of 18 workers idle),
+/// the ceiling amortizes the atomic cursor on huge batch jobs (100k-item
+/// simulations measure fastest at ~1024, A/B-verified interleaved).
+const BATCH_MIN: usize = 32;
+const BATCH_MAX: usize = 1024;
 
 struct Job {
     data: *const (),                         // points at the caller's `f`
     run: unsafe fn(*const (), usize, usize), // trampoline: calls f over [lo,hi)
     end: usize,
+    batch: usize, // grab size, sized once per job from the job's total span
 }
 // SAFETY: a Job is only published while the dispatching thread blocks until every
 // worker has finished it, so `data` outlives the workers' use of it.
@@ -75,22 +79,24 @@ fn shared() -> &'static Shared {
 fn worker(s: &'static Shared, _w: usize) {
     let mut last_gen = 0u64;
     loop {
-        let (data, run, end) = {
+        let (data, run, end, batch) = {
             let mut g = lock(&s.inner);
             while g.generation == last_gen {
                 g = s.ready.wait(g).unwrap_or_else(|e| e.into_inner()); // predicate guards spurious/early wakeups
             }
             last_gen = g.generation;
             let job = g.job.as_ref().unwrap();
-            (job.data, job.run, job.end)
+            (job.data, job.run, job.end, job.batch)
         };
-        // dynamic load balancing: grab batches until the work is drained
+        // dynamic load balancing: grab fixed-size batches until the work is
+        // drained. A racing worker's overshoot is benign: hi clamps to `end`
+        // and a base past `end` just exits the loop.
         loop {
-            let base = s.cursor.fetch_add(BATCH, Ordering::Relaxed);
+            let base = s.cursor.fetch_add(batch, Ordering::Relaxed);
             if base >= end {
                 break;
             }
-            let hi = (base + BATCH).min(end);
+            let hi = (base + batch).min(end);
             // D-WP-1: a panicking task used to kill the worker thread, which
             // then never decremented `remaining` — the dispatcher hung
             // forever. Catch, keep draining, and re-raise on the dispatcher
@@ -129,11 +135,22 @@ pub fn for_each<F: Fn(usize) + Sync>(start: usize, end: usize, f: F) {
     let data = &f as *const F as *const ();
     let run: unsafe fn(*const (), usize, usize) = trampoline::<F>;
 
+    // Grab size, fixed for the whole job: ~4 grabs per worker over the job's
+    // span, clamped to [BATCH_MIN, BATCH_MAX]. Small jobs (the engine's real
+    // per-frame passes are <= MAX_EDICTS = 2048 items) get small grabs so every
+    // core gets work — a flat 256-grab idles ~10 of 18 workers there
+    // (1.08 ms -> 0.59 ms per 2048-item job, A/B interleaved); 100k-item batch
+    // jobs clamp to the ceiling, which the entity bench measures fastest
+    // (258.8 M/s SoA vs 249.4 flat-256). Sizing once per job (not per grab)
+    // keeps grabs uniform: a remaining-based grab shrinks geometrically
+    // mid-job and measured 12% slower on the bench.
+    let batch = ((end - start) / (s.workers * 4)).clamp(BATCH_MIN, BATCH_MAX);
+
     {
         let mut g = lock(&s.inner);
         s.cursor.store(start, Ordering::Relaxed); // visible to workers via the lock release
         s.panicked.store(false, Ordering::Release); // fresh job, fresh panic state
-        g.job = Some(Job { data, run, end });
+        g.job = Some(Job { data, run, end, batch });
         g.generation = g.generation.wrapping_add(1);
         g.remaining = s.workers;
     }
