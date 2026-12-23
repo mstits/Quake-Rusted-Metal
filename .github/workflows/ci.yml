@@ -45,7 +45,19 @@ jobs:
 
       - name: Workspace tests (all parity harnesses D-HARNESS-1..5)
         working-directory: rust
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee /tmp/test_out.txt
+
+      # CI logs are hard to fetch from the dev machine's sandbox; the job
+      # summary IS readable via the API, so on failure dump the tail there.
+      - name: Dump failure tail to summary
+        if: failure()
+        run: |
+          echo '### cargo test tail' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          tail -150 /tmp/test_out.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clippy (informational — pre-existing engine warnings expected)
         working-directory: rust
