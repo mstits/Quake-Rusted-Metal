@@ -33,6 +33,9 @@ jobs:
           key: ci-rust-1.88-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: ci-rust-1.88-
 
+      - name: libclang for bindgen (quakecore/build.rs needs it at build time)
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
       - name: Workspace tests (all parity harnesses D-HARNESS-1..5)
         working-directory: rust
         run: cargo test --workspace
