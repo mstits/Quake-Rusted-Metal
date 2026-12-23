@@ -450,3 +450,24 @@ green after every fix batch.
   are compile+parity verified; a live desync exercise against a hostile server
   would close the last runtime-verification gap. (The sv_main difftest suite
   — the last P5 harness item — is done: D-HARNESS-4.)
+
+## Performance cvars (optional paths, default OFF — no behavioral deviation)
+These don't change game behavior on valid input; they are renderer performance
+levers the compile+test machine can A/B. All default to the shipping path.
+- `r_rt_gi_halfres` (default 0): moves the diffuse-GI bounce (rtQuality >= 2)
+  out of `raytraceMain` into a separate half-resolution pass
+  (`giHalfRes` + `applyGI`, own Metal library so a compile failure there cannot
+  take down the main RT pipeline). Same estimator constants as the inline loop
+  (keyDirCenter, albedo/BSP-light factors, sky bounce); hit position is
+  reconstructed from the normalized depth buffer (depth = dist/100000), one
+  bounce per 2x2 quad. 4x fewer GI bounce rays. The tone map is deferred to
+  `applyGI` so GI sums pre-tonemap exactly like the inline path; SVGF and the
+  denoiser still read the final color. Unverified runtime: shader compiles at
+  runtime (no offline Metal compiler here); if the GI library fails to build
+  the path disarms and inline GI keeps rendering.
+- `r_rt_tg` (default 0 = auto): RT dispatch threadgroup shape override
+  (8/16/32 square edge). Auto derives TEW x maxTotal/TEW. Occupancy A/B knob
+  for the register-bound intersector pipeline.
+- `metalfx_scale` (settings file, default 2.0, existing): RT internal
+  resolution scale consumed by the MetalFX temporal path.
+- `r_svgf` (default 0, existing): mode 2 adds variance-aware moment tracking.
