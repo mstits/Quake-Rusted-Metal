@@ -12,7 +12,8 @@ The GPU branch was already an ancestor of the audit branch at merge time.
 
 The local archive `local-history` at `0b0fc6f` has the same Git tree as
 the initial repository snapshot `b3596db`. Its separate commit history stays
-local. The two GitHub branches remain available for reference.
+local. Both remote branches were deleted after verifying that their tips
+were ancestors of `main`. The commit links above preserve the references.
 
 To check for new work from the repository root, run
 
