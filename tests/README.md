@@ -1,4 +1,4 @@
-# Quake Rust Metal tests
+# Quake Rusted Metal tests
 
 Run the C++ checks from the repository root. Each links the relevant engine sources into a standalone test program.
 

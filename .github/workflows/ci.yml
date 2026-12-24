@@ -14,7 +14,7 @@ concurrency:
 jobs:
   # The Rust layout assertions and bindgen types require the Apple ABI.
   rust-gates:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
 
   # The full build also needs the Xcode Metal compiler.
   metal-build:
-    runs-on: macos-14
+    runs-on: macos-latest
     continue-on-error: true
     timeout-minutes: 60
     steps:

@@ -1,4 +1,4 @@
-# Quake Rust Metal
+# Quake Rusted Metal
 
 Maintained by [mstits](https://github.com/mstits).
 
@@ -298,7 +298,7 @@ capture and loading-screen diagnostics.
 ## Project Structure
 
 ```text
-Quake-Rust-Metal/
+Quake-Rusted-Metal/
 ├── src/core/                     # id Tech 1 engine core — C sources and headers
 │                                 # only 3 compiled: console.c, host.c, pr_exec.c (variadic shims)
 ├── rust/                         # Rust core — compiled into libquakecore.a
