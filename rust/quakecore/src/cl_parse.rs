@@ -149,7 +149,6 @@ extern "C" {
     fn Host_EndGame(message: *const c_char, ...);
     fn Con_Printf(fmt: *const c_char, ...);
     fn Con_DPrintf(fmt: *const c_char, ...);
-    fn Sys_Error(error: *const c_char, ...);
     fn Sys_FloatTime() -> f64;
     fn CL_ClearState();
     fn CL_SignonReply();
@@ -185,7 +184,6 @@ extern "C" {
     // libc
     fn rand() -> c_int;
     fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
-    fn strcpy(d: *mut c_char, s: *const c_char) -> *mut c_char;
     fn strncpy(d: *mut c_char, s: *const c_char, n: usize) -> *mut c_char;
     fn Q_strncpy(dst: *mut c_char, src: *const c_char, count: c_int);
 }

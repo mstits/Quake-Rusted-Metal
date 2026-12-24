@@ -172,8 +172,8 @@ pub unsafe extern "C" fn W_LoadWadFile(filename: *const c_char) {
         Err(WadCheckError::LumpOutOfBounds(i)) => {
             Sys_Error(c"W_LoadWadFile: lump %i out of file bounds\n".as_ptr(), i);
         }
-        Err(WadCheckError::QpicOverflow { name, .. }) => {
-            Sys_Error(c"W_LoadWadFile: qpic %.16s overflows its lump\n".as_ptr(), name);
+        Err(WadCheckError::QpicOverflow { name, lump_index }) => {
+            Sys_Error(c"W_LoadWadFile: qpic %.16s overflows lump %d\n".as_ptr(), name, lump_index);
         }
     }
 }

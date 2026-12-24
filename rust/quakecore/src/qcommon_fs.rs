@@ -36,7 +36,7 @@ extern "C" {
     fn Sys_FileOpenRead(path: *const c_char, handle: *mut c_int) -> c_int;
     fn Sys_FileOpenWrite(path: *const c_char) -> c_int;
     fn Sys_FileRead(handle: c_int, dest: *mut c_void, count: c_int) -> c_int;
-    fn Sys_FileWrite(handle: c_int, data: *mut c_void, count: c_int) -> c_int;
+    fn Sys_FileWrite(handle: c_int, data: *const c_void, count: c_int) -> c_int;
     fn Sys_FileClose(handle: c_int);
     fn Sys_mkdir(path: *const c_char);
     fn Con_Printf(fmt: *const c_char, ...);
@@ -254,7 +254,7 @@ extern "C" {
     fn Hunk_AllocName(size: c_int, name: *const c_char) -> *mut c_void;
     fn Hunk_TempAlloc(size: c_int) -> *mut c_void;
     fn Z_Malloc(size: c_int) -> *mut c_void;
-    fn Cache_Alloc(cu: *mut c_void, size: c_int, name: *const c_char) -> *mut c_void;
+    fn Cache_Alloc(cu: *mut crate::ffi::cache_user_t, size: c_int, name: *const c_char) -> *mut c_void;
     fn Draw_BeginDisc();
     fn Draw_EndDisc();
 }
@@ -280,7 +280,7 @@ pub unsafe extern "C" fn COM_LoadFile(path: *const c_char, usehunk: c_int) -> *m
     } else if usehunk == 0 {
         Z_Malloc(len + 1) as *mut u8
     } else if usehunk == 3 {
-        Cache_Alloc(*addr_of!(LOADCACHE), len + 1, basep) as *mut u8
+        Cache_Alloc((*addr_of!(LOADCACHE)).cast(), len + 1, basep) as *mut u8
     } else if usehunk == 4 {
         if len + 1 > *addr_of!(LOADSIZE) {
             Hunk_TempAlloc(len + 1) as *mut u8
@@ -560,8 +560,8 @@ const NUM_SAFE_ARGVS: usize = 7;
 pub struct CvarT {
     name: *const c_char,
     string: *const c_char,
-    archive: c_int,
-    server: c_int,
+    archive: u32,
+    server: u32,
     value: f32,
     next: *mut CvarT,
 }
@@ -573,7 +573,7 @@ type FloatFn = unsafe extern "C" fn(f32) -> f32;
 extern "C" {
     fn Cvar_Set(name: *const c_char, value: *const c_char);
     fn Cvar_RegisterVariable(v: *mut CvarT);
-    fn Cmd_AddCommand(name: *const c_char, func: unsafe extern "C" fn());
+    fn Cmd_AddCommand(name: *const c_char, func: Option<unsafe extern "C" fn()>);
 }
 
 // largv/argvdummy/safeargvs were file-static in qcommon.c (private to InitArgv);
@@ -690,7 +690,7 @@ pub unsafe extern "C" fn COM_Init(_basedir: *const c_char) {
 
     Cvar_RegisterVariable(addr_of_mut!(registered));
     Cvar_RegisterVariable(addr_of_mut!(cmdline));
-    Cmd_AddCommand(c"path".as_ptr(), COM_Path_f);
+    Cmd_AddCommand(c"path".as_ptr(), Some(COM_Path_f));
 
     COM_InitFilesystem();
     COM_CheckRegistered();

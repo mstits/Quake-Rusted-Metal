@@ -7,11 +7,8 @@
 # performance-affecting change: run before, run after, compare the means
 # against the run-to-run spread.
 #
-# Fullscreen is forced: windowed presents go through the WindowServer
-# compositor, which holds drawables to the panel's adaptive refresh
-# cadence (~100Hz) — nextDrawable then paces the whole engine and every
-# run reads ~99 fps no matter what the engine costs. Fullscreen presents
-# directly and the numbers track real engine throughput.
+# Fullscreen presentation can still be display-paced. For completed GPU
+# frame rates without presentation, use tests/benchmark.py --offscreen.
 #
 # Usage: tests/bench_timedemo.sh [runs] [demo ...]
 #   defaults: 3 runs each of demo1 demo2 demo3
@@ -43,11 +40,10 @@ for demo in "${DEMOS[@]}"; do
     : > "$OUT/$demo.txt"
     for i in $(seq 1 "$RUNS"); do
         # The result line is "NNN frames  SS.S seconds  FFF.F fps"
-        line=$("$BIN" -basedir . -timedemoexit +vid_fullscreen 1 ${MQ_BENCH_ARGS:-} \
+        if ! line=$("$BIN" -basedir . -nocdaudio -timedemoexit +vid_fullscreen 1 ${MQ_BENCH_ARGS:-} \
                +timedemo "$demo" 2>/dev/null \
-               | grep ' fps$' | tail -1) || true
-        if [ -z "$line" ]; then
-            echo "bench-timedemo: $demo run $i produced no fps line" >&2
+               | grep -E '^[[:space:]]*[0-9]+ frames .* seconds .* fps$' | tail -1); then
+            echo "bench-timedemo: $demo run $i failed or produced no fps line" >&2
             exit 1
         fi
         fps=$(echo "$line" | awk '{print $(NF-1)}')

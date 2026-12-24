@@ -288,7 +288,7 @@ mod engine {
         fn S_PaintChannels(endtime: i32);
         fn SND_InitScaletable();
         fn Mod_PointInLeaf(p: *const f32, model: *mut model_t) -> *mut mleaf_t;
-        fn Cmd_AddCommand(name: *const c_char, func: extern "C" fn());
+        fn Cmd_AddCommand(name: *const c_char, func: Option<unsafe extern "C" fn()>);
         fn Cmd_Argc() -> i32;
         fn Cmd_Argv(i: i32) -> *mut c_char;
         fn Cvar_RegisterVariable(v: *mut CvarT);
@@ -297,7 +297,7 @@ mod engine {
         fn COM_CheckParm(parm: *const c_char) -> i32;
         fn Con_Printf(fmt: *const c_char, ...);
         fn Sys_Error(fmt: *const c_char, ...);
-        fn Cache_Check(c: *mut c_void) -> *mut c_void;
+        fn Cache_Check(c: *mut crate::ffi::cache_user_t) -> *mut c_void;
         fn Q_strlen(s: *const c_char) -> i32;
         fn Q_strcmp(a: *const c_char, b: *const c_char) -> i32;
         fn Q_strcpy(d: *mut c_char, s: *const c_char);
@@ -355,11 +355,11 @@ mod engine {
             Con_Printf(c"\nSound Initialization\n".as_ptr());
             if COM_CheckParm(c"-nosound".as_ptr()) != 0 { return; }
             if COM_CheckParm(c"-simsound".as_ptr()) != 0 { fakedma = 1; }
-            Cmd_AddCommand(c"play".as_ptr(), S_Play);
-            Cmd_AddCommand(c"playvol".as_ptr(), S_PlayVol);
-            Cmd_AddCommand(c"stopsound".as_ptr(), S_StopAllSoundsC);
-            Cmd_AddCommand(c"soundlist".as_ptr(), S_SoundList);
-            Cmd_AddCommand(c"soundinfo".as_ptr(), S_SoundInfo_f);
+            Cmd_AddCommand(c"play".as_ptr(), Some(S_Play));
+            Cmd_AddCommand(c"playvol".as_ptr(), Some(S_PlayVol));
+            Cmd_AddCommand(c"stopsound".as_ptr(), Some(S_StopAllSoundsC));
+            Cmd_AddCommand(c"soundlist".as_ptr(), Some(S_SoundList));
+            Cmd_AddCommand(c"soundinfo".as_ptr(), Some(S_SoundInfo_f));
             Cvar_RegisterVariable(addr_of_mut!(nosound));
             Cvar_RegisterVariable(addr_of_mut!(volume));
             Cvar_RegisterVariable(addr_of_mut!(precache));
@@ -430,7 +430,7 @@ mod engine {
     #[no_mangle] pub unsafe extern "C" fn S_TouchSound(name: *mut c_char) {
         if sound_started == 0 { return; }
         let sfx = S_FindName(name);
-        Cache_Check(addr_of_mut!((*sfx).cache) as *mut c_void);
+        Cache_Check(addr_of_mut!((*sfx).cache));
     }
 
     #[no_mangle] pub unsafe extern "C" fn S_PrecacheSound(name: *mut c_char) -> *mut SfxT {
@@ -709,7 +709,7 @@ mod engine {
             let mut i = 0;
             while i < num_sfx {
                 let sfx = sfx_at(i);
-                let sc = Cache_Check(addr_of_mut!((*sfx).cache) as *mut c_void) as *mut SfxCache;
+                let sc = Cache_Check(addr_of_mut!((*sfx).cache)) as *mut SfxCache;
                 if !sc.is_null() {
                     let size = (*sc).length * (*sc).width * ((*sc).stereo + 1);
                     total += size;
@@ -722,9 +722,9 @@ mod engine {
         }
     }
 
-    #[no_mangle] pub unsafe extern "C" fn S_LocalSound(sound: *mut c_char) {
+    #[no_mangle] pub unsafe extern "C" fn S_LocalSound(sound: *const c_char) {
         if nosound.value != 0.0 || sound_started == 0 { return; }
-        let sfx = S_PrecacheSound(sound);
+        let sfx = S_PrecacheSound(sound.cast_mut());
         if sfx.is_null() {
             Con_Printf(c"S_LocalSound: can't cache %s\n".as_ptr(), sound);
             return;

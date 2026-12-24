@@ -22,11 +22,15 @@ extern "C" {
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <stdio.h>
 #include <vector>
 #include <string>
 #include <fstream>
 #include <unordered_map>
 #include <atomic>
+#include <algorithm>
+#include <mutex>
 
 #include "vid_metal.hpp"
 #include "Metal_Settings.h"
@@ -60,6 +64,43 @@ extern "C" {
 }
 
 static dispatch_semaphore_t _frameSemaphore;
+extern "C" CGSize Sys_BenchmarkSize(void);
+static std::atomic<unsigned> completedFrames{0}, completedRT{0}, gpuErrors{0};
+static std::mutex sampleLock;
+static std::vector<double> gpuTimes;
+static bool sampling = false;
+
+extern "C" unsigned MQ_CompletedFrames(void) { return completedFrames.load(); }
+extern "C" void MQ_StartFrameStats(void) {
+    std::lock_guard<std::mutex> lock(sampleLock);
+    gpuTimes.clear();
+    gpuTimes.reserve(8192);
+    sampling = true;
+}
+
+extern "C" void MQ_ReportGPU(void) {
+    std::vector<double> times;
+    {
+        std::lock_guard<std::mutex> lock(sampleLock);
+        sampling = false;
+        times.swap(gpuTimes);
+    }
+    if (times.size() > 1) {
+        std::sort(times.begin(), times.end());
+        size_t peak = 0, first = 0;
+        std::vector<double> ms;
+        for (size_t i = 1; i < times.size(); ++i) {
+            while (times[i] - times[first] >= 1.0) ++first;
+            peak = std::max(peak, i - first + 1);
+            ms.push_back((times[i] - times[i-1]) * 1000.0);
+        }
+        std::sort(ms.begin(), ms.end());
+        Sys_Printf((char*)"Pacing: peak %zu fps over 1s, median %.2f ms, p99 %.2f ms\n",
+                   peak, ms[ms.size()/2], ms[ms.size()*99/100]);
+    }
+    Sys_Printf((char*)"Metal: %u frames completed, %u RT passes, %u GPU errors\n",
+               completedFrames.load(), completedRT.load(), gpuErrors.load());
+}
 
 namespace MetalFX {
     class SpatialScaler : public NS::Object {
@@ -192,7 +233,8 @@ static const size_t                kReservoirStride      = 16; // bytes per pixe
 // the function so we keep it for the process lifetime.
 static MTL::Function*              _pRTFunction           = nullptr;
 static MTL::ArgumentEncoder*       _pRTArgEncoder         = nullptr;
-static MTL::Buffer*                _pRTArgBuffer          = nullptr;
+static MTL::Buffer* rtArguments[MaxFramesInFlight] = {};
+static MTL::Texture* benchTargets[MaxFramesInFlight] = {};
 
 static MTL::ComputePipelineState* _pRTComputeState = nullptr;
 // Metal particle render pass: draws mq_part_* as camera-projected point sprites
@@ -1248,8 +1290,7 @@ static void BuildRTXWorld() {
     // current slot; the rings own the allocations.
     static MQUploadRing _vertRing, _idxRing, _ttiRing, _dynRing, _instRing,
                         _entVRing, _entIRing, _offsetsRing;
-    static int _ringSlot = 0;
-    _ringSlot = (_ringSlot + 1) % MaxFramesInFlight;
+    const int _ringSlot = _currentFrame;
 
     // These unified vertex/index buffers upload in BOTH modes: the shader
     // reads normals and UVs through them via the rebased global prim id
@@ -1273,8 +1314,10 @@ static void BuildRTXWorld() {
         if (!canRefit) {
             _pRTBLAS = _pDevice->newAccelerationStructure(sizes.accelerationStructureSize);
         }
+        // Metal can report zero scratch bytes on Apple GPUs. Keep a valid
+        // buffer bound for every AS build and refit, including that case.
         auto* scratchBuffer = _pDevice->newBuffer(
-            canRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize,
+            std::max<NS::UInteger>(256, canRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize),
             MTL::ResourceStorageModePrivate);
 
         // Async BLAS build / refit. No CPU wait and no event signal here:
@@ -1355,7 +1398,7 @@ static void BuildRTXWorld() {
 
         MTL::AccelerationStructureSizes iasSizes = _pDevice->accelerationStructureSizes(iasDesc);
         _pRTInstancedAS = _pDevice->newAccelerationStructure(iasSizes.accelerationStructureSize);
-        auto* iasScratch = _pDevice->newBuffer(iasSizes.buildScratchBufferSize, MTL::ResourceStorageModePrivate);
+        auto* iasScratch = _pDevice->newBuffer(std::max<NS::UInteger>(256, iasSizes.buildScratchBufferSize), MTL::ResourceStorageModePrivate);
 
         auto* iasCmdBuf = _pCommandQueue->commandBuffer();
         iasCmdBuf->setLabel(NS::String::string("IAS Build", NS::UTF8StringEncoding));
@@ -1400,7 +1443,7 @@ static void BuildRTXWorld() {
             wDesc->setGeometryDescriptors(NS::Array::array((NS::Object*)wGeom));
             MTL::AccelerationStructureSizes wSizes = _pDevice->accelerationStructureSizes(wDesc);
             _pWorldBLAS = _pDevice->newAccelerationStructure(wSizes.accelerationStructureSize);
-            auto* wScratch = _pDevice->newBuffer(wSizes.buildScratchBufferSize, MTL::ResourceStorageModePrivate);
+            auto* wScratch = _pDevice->newBuffer(std::max<NS::UInteger>(256, wSizes.buildScratchBufferSize), MTL::ResourceStorageModePrivate);
 
             auto* wCmd = _pCommandQueue->commandBuffer();
             wCmd->setLabel(NS::String::string("World BLAS Build (split)", NS::UTF8StringEncoding));
@@ -1452,7 +1495,7 @@ static void BuildRTXWorld() {
                 _pEntityBLAS = _pDevice->newAccelerationStructure(eSizes.accelerationStructureSize);
             }
             auto* eScratch = _pDevice->newBuffer(
-                entCanRefit ? eSizes.refitScratchBufferSize : eSizes.buildScratchBufferSize,
+                std::max<NS::UInteger>(256, entCanRefit ? eSizes.refitScratchBufferSize : eSizes.buildScratchBufferSize),
                 MTL::ResourceStorageModePrivate);
 
             auto* eCmd = _pCommandQueue->commandBuffer();
@@ -1909,8 +1952,11 @@ static void BuildPipeline() {
     pArchiveDesc->setUrl(archiveUrl);
     _pShaderArchive = _pDevice->newBinaryArchive(pArchiveDesc, &pArchiveError);
     if (!_pShaderArchive) {
-        _pShaderArchive = _pDevice->newBinaryArchive(nullptr, &pArchiveError);
+        // A cold or incompatible cache needs an empty descriptor, not a null one.
+        pArchiveDesc->setUrl(nullptr);
+        _pShaderArchive = _pDevice->newBinaryArchive(pArchiveDesc, &pArchiveError);
     }
+    pArchiveDesc->release();
     MTL::BinaryArchive* pArchive = _pShaderArchive;
     
     if (pArchive) {
@@ -1980,11 +2026,8 @@ static void BuildPipeline() {
         }
     }
     
-    // Serialize the archive back to disk to ensure zero-stutter on next launch
-    if (pArchive) {
-        ((void (*)(id, SEL, id, id))objc_msgSend)((id)pArchive, sel_registerName("serializeToURL:error:"), (id)archiveUrl, nullptr);
-        pArchive->release();
-    }
+    // _pShaderArchive owns the single reference until VID_Shutdown.
+    // Never overwrite an archive while Metal may still have it mapped.
 
     const char* rtShaderSource = R"(
         #include <metal_stdlib>
@@ -2942,10 +2985,11 @@ static void BuildPipeline() {
         _pRTFunction = pRTFn;
         _pRTArgEncoder = pRTFn->newArgumentEncoder(5);
         if (_pRTArgEncoder) {
-            _pRTArgBuffer = _pDevice->newBuffer(
-                _pRTArgEncoder->encodedLength(),
-                MTL::ResourceStorageModeShared);
-            _pRTArgBuffer->setLabel(NS::String::string("RT arg buffer", NS::UTF8StringEncoding));
+            for (auto& buffer : rtArguments) {
+                buffer = _pDevice->newBuffer(_pRTArgEncoder->encodedLength(), MTL::ResourceStorageModeShared);
+                if (!buffer) Sys_Error((char*)"RT argument allocation failed");
+                buffer->setLabel(NS::String::string("RT arg buffer", NS::UTF8StringEncoding));
+            }
             Con_Printf("RT: argument buffer ready (%lu bytes)\n",
                        (unsigned long)_pRTArgEncoder->encodedLength());
         }
@@ -3195,7 +3239,8 @@ extern "C" void VID_Init(unsigned char *palette) {
                   : (int)((float)rtH * ((float)w / (float)h) + 0.5f);
     Con_Printf("MetalFX: internal RT resolution %dx%d (scale %.2f)\n", rtW, rtH, mfxScale);
     auto* pRTDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, rtW, rtH, false);
-    pRTDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead); pRTDesc->setStorageMode(MTL::StorageModePrivate);
+    // Particles and sprites blend into the ray-traced image after compute.
+    pRTDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget); pRTDesc->setStorageMode(MTL::StorageModePrivate);
     _pRTOutputTexture = _pDevice->newTexture(pRTDesc);
     // Depth texture for MetalFX temporal (R32Float, same size as RT output)
     auto* pDepthDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatR32Float, rtW, rtH, false);
@@ -3537,6 +3582,8 @@ kernel void svgfVariance(
 // host_framecount is owned by host.rs; used by the r_capframe harness to
 // fire the capture on a specific frame.
 extern "C" int host_framecount;
+extern "C" int scr_drawloading;
+extern "C" void Sys_CaptureDrawable(void *, void *, int, int);
 
 // CaptureRTColor — blit the path-traced color texture (_pRTOutputTexture,
 // BGRA8) into a Shared-storage readback texture, read back the pixels, and
@@ -4125,19 +4172,43 @@ extern "C" void VID_Update(vrect_t *rects) {
         }
     }
 
-    BuildRTXWorld();
     bool _prof = (r_gpuprofile.value != 0.0f);
     double _profT0 = _prof ? Sys_FloatTime() : 0.0;
     if (dispatch_semaphore_wait(_frameSemaphore, dispatch_time(DISPATCH_TIME_NOW, 1000 * NSEC_PER_MSEC)) != 0) { pPool->release(); return; }
     double _profT1 = _prof ? Sys_FloatTime() : 0.0;
     _currentFrame = (_currentFrame + 1) % MaxFramesInFlight;
     auto* pCurrentIdxTex = _pIndexTextures[_currentFrame];
-    auto* pDrawable = (CA::MetalDrawable*)Sys_GetNextDrawable(_pMetalLayer);
-    if (!pDrawable) { dispatch_semaphore_signal(_frameSemaphore); pPool->release(); return; }
+    static const bool benchmark = COM_CheckParm("-mqbench") != 0;
+    static const bool offscreen = benchmark && COM_CheckParm("-offscreen");
+    auto* pDrawable = offscreen ? nullptr : (CA::MetalDrawable*)Sys_GetNextDrawable(_pMetalLayer);
+    if (!offscreen && !pDrawable) { dispatch_semaphore_signal(_frameSemaphore); pPool->release(); return; }
+    if (offscreen && !benchTargets[_currentFrame]) {
+        const CGSize size = Sys_BenchmarkSize();
+        auto* desc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, size.width, size.height, false);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        desc->setUsage(MTL::TextureUsageRenderTarget);
+        benchTargets[_currentFrame] = _pDevice->newTexture(desc);
+        if (!benchTargets[_currentFrame]) Sys_Error((char*)"Offscreen allocation failed");
+    }
+    auto* target = pDrawable ? pDrawable->texture() : benchTargets[_currentFrame];
+    static bool reported = false;
+    if (benchmark && !reported && cls.signon == SIGNONS) {
+        Sys_Printf((char*)"Target: %s %lux%lu, host_maxfps %.0f, VSync %.0f\n",
+                   offscreen ? "offscreen" : "window", (unsigned long)target->width(),
+                   (unsigned long)target->height(), Cvar_VariableValue((char*)"host_maxfps"),
+                   Cvar_VariableValue((char*)"vid_vsync"));
+        reported = true;
+    }
     // nextDrawable is where presentation pacing bites (it blocks until the
     // display pipeline frees a drawable), so time it apart from encode.
     double _profTD = _prof ? Sys_FloatTime() : 0.0;
     
+    // Wait for a free frame before writing any CPU-visible upload slot.
+    BuildRTXWorld();
+    auto* _pRTArgBuffer = rtArguments[_currentFrame];
+    const bool trace = vid_rtx.value && _pRTComputeState && _pRTInstancedAS &&
+                       cl.worldmodel && cls.signon == SIGNONS && _pInstanceOffsetsBuffer;
+    const double encodeStart = _prof ? Sys_FloatTime() : 0.0;
     auto* pCmdCompute = _pCommandQueue->commandBuffer();
     auto* pCmdRender = _pCommandQueue->commandBuffer();
     // Label the command buffers so Instruments / Metal Debugger groups
@@ -4162,7 +4233,7 @@ extern "C" void VID_Update(vrect_t *rects) {
     // Whether the MetalFX temporal scaler both encodes (thread 0) and is
     // the texture the composite samples (thread 1) this frame. Decided
     // once here so the two concurrently-encoded threads can't disagree.
-    const bool mfxTemporalActive = vid_rtx.value && _pRTComputeState && _pRTInstancedAS &&
+    const bool mfxTemporalActive = trace &&
         _pTemporalScaler && _pMFXOutputTexture && _pRTDepthTexture && _pRTMotionTexture &&
         MQ_GetSettings()->metalfx_mode == MQ_METALFX_TEMPORAL;
 
@@ -4176,7 +4247,7 @@ extern "C" void VID_Update(vrect_t *rects) {
         if (threadIndex == 0) {
             // --- Thread 0: Compute Pass (Raytracing, Denoising, MetalFX) ---
             auto* pPool1 = NS::AutoreleasePool::alloc()->init();
-            if (vid_rtx.value && _pRTComputeState && _pRTInstancedAS) {
+            if (trace) {
                 if (_rtBLASEvent && _rtBLASEventValue > 0) {
                     ((void (*)(id, SEL, id, uint64_t))objc_msgSend)((id)pCmdCompute,
                         sel_registerName("encodeWaitForEvent:value:"), (id)_rtBLASEvent, _rtBLASEventValue);
@@ -4530,7 +4601,9 @@ extern "C" void VID_Update(vrect_t *rects) {
             ((void (*)(id, SEL, id, uint64_t))objc_msgSend)((id)pCmdCompute,
                 sel_registerName("encodeSignalEvent:value:"), (id)_glitchSyncEvent, _glitchSyncValue);
 
-            pCmdCompute->addCompletedHandler([](MTL::CommandBuffer* pCmd) {
+            pCmdCompute->addCompletedHandler([trace](MTL::CommandBuffer* pCmd) {
+                if (pCmd->status() == MTL::CommandBufferStatusError) ++gpuErrors;
+                else if (benchmark && trace) ++completedRT;
                 _gpuComputeUs.fetch_add((uint64_t)((pCmd->GPUEndTime() - pCmd->GPUStartTime()) * 1e6), std::memory_order_relaxed);
                 _gpuComputeN.fetch_add(1, std::memory_order_relaxed);
             });
@@ -4546,7 +4619,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 sel_registerName("encodeWaitForEvent:value:"), (id)_glitchSyncEvent, _glitchSyncValue);
                 
             auto* pRpd = MTL::RenderPassDescriptor::alloc()->init();
-            pRpd->colorAttachments()->object(0)->setTexture(pDrawable->texture()); pRpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare); pRpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+            pRpd->colorAttachments()->object(0)->setTexture(target); pRpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare); pRpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
             
             auto* pEnc = pCmdRender->renderCommandEncoder(pRpd);
             // Select the PostFX pipeline specialized for the currently-enabled
@@ -4608,8 +4681,8 @@ extern "C" void VID_Update(vrect_t *rects) {
             postfx.underwater = (MQ_GetSettings()->underwater_fx && r_viewleaf && r_viewleaf->contents <= CONTENTS_WATER) ? 1.0f : 0.0f;
             postfx.crt_mode = MQ_GetSettings()->crt_mode ? 1.0f : 0.0f;
             postfx.liquid_glass = MQ_GetSettings()->liquid_glass_ui ? 1.0f : 0.0f;
-            postfx.resolution[0] = (float)pDrawable->texture()->width();
-            postfx.resolution[1] = (float)pDrawable->texture()->height();
+            postfx.resolution[0] = (float)target->width();
+            postfx.resolution[1] = (float)target->height();
             postfx.ssao_enabled = MQ_GetSettings()->ssao_enabled ? 1.0f : 0.0f;
             postfx.edr_enabled = MQ_GetSettings()->edr_enabled ? 1.0f : 0.0f;
             postfx.chromatic_aberration = MQ_GetSettings()->chromatic_aberration ? 1.0f : 0.0f;
@@ -4705,7 +4778,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 && _pPrevColorTexture && _pFrameInterpOutput
                 && _pRTMotionTexture && _pRTDepthTexture) {
                 int fiRes = MQ_FI_Encode(_pFrameInterpolator, pCmdRender,
-                                         (void*)pDrawable->texture(),
+                                         (void*)target,
                                          (void*)_pPrevColorTexture,
                                          (void*)_pRTMotionTexture,
                                          (void*)_pRTDepthTexture,
@@ -4713,13 +4786,22 @@ extern "C" void VID_Update(vrect_t *rects) {
                                          0.5f);
                 if (fiRes == 0) {
                     auto* pBlit = pCmdRender->blitCommandEncoder();
-                    pBlit->copyFromTexture(pDrawable->texture(), _pPrevColorTexture);
+                    pBlit->copyFromTexture(target, _pPrevColorTexture);
                     pBlit->endEncoding();
                 }
             }
 
-            pCmdRender->presentDrawable(pDrawable);
+            static const bool capture = getenv("MQ_CAPTURE_DIR") != nullptr;
+            if (capture && pDrawable && (scr_drawloading || (host_framecount > 0 && host_framecount % 240 == 0)))
+                Sys_CaptureDrawable(pCmdRender, pDrawable, host_framecount, scr_drawloading);
+            if (pDrawable) pCmdRender->presentDrawable(pDrawable);
             pCmdRender->addCompletedHandler([](MTL::CommandBuffer* pCmd) {
+                if (pCmd->status() == MTL::CommandBufferStatusError) ++gpuErrors;
+                else if (benchmark) {
+                    std::lock_guard<std::mutex> lock(sampleLock);
+                    if (sampling) gpuTimes.push_back(pCmd->GPUEndTime());
+                    ++completedFrames;
+                }
                 _gpuRenderUs.fetch_add((uint64_t)((pCmd->GPUEndTime() - pCmd->GPUStartTime()) * 1e6), std::memory_order_relaxed);
                 _gpuRenderN.fetch_add(1, std::memory_order_relaxed);
                 dispatch_semaphore_signal(_frameSemaphore);
@@ -4734,7 +4816,7 @@ extern "C" void VID_Update(vrect_t *rects) {
         static int _pf = 0; static double _aWait = 0, _aDraw = 0, _aEnc = 0;
         _aWait += (_profT1 - _profT0) * 1000.0;   // CPU blocked on _frameSemaphore (GPU-bound signal)
         _aDraw += (_profTD - _profT1) * 1000.0;   // CPU blocked in nextDrawable (presentation pacing)
-        _aEnc  += (_profT2 - _profTD) * 1000.0;   // CPU encode + submit (parallel 2-pass)
+        _aEnc  += (_profT2 - encodeStart) * 1000.0;   // CPU encode + submit (parallel 2-pass)
         if (++_pf >= 60) {
             uint32_t cn = _gpuComputeN.exchange(0); uint64_t cu = _gpuComputeUs.exchange(0);
             uint32_t rn = _gpuRenderN.exchange(0);  uint64_t ru = _gpuRenderUs.exchange(0);
@@ -4771,10 +4853,18 @@ extern "C" void VID_Shutdown(void) {
     // archive instead of recompiling from source. The file is ~30–200KB
     // depending on what shaders actually ran this session.
     if (_pShaderArchive) {
-        NS::Error* err = nullptr;
-        auto* url = NS::URL::fileURLWithPath(NS::String::string("id1/quake_shader_cache.bin", NS::UTF8StringEncoding));
-        ((void (*)(id, SEL, id, id*))objc_msgSend)((id)_pShaderArchive,
-            sel_registerName("serializeToURL:error:"), (id)url, (id*)&err);
+        char tmp[] = "id1/quake_shader_cache.XXXXXX";
+        int fd = mkstemp(tmp);
+        if (fd >= 0) {
+            close(fd);
+            NS::Error* err = nullptr;
+            auto* url = NS::URL::fileURLWithPath(NS::String::string(tmp, NS::UTF8StringEncoding));
+            if (!_pShaderArchive->serializeToURL(url, &err) ||
+                rename(tmp, "id1/quake_shader_cache.bin") != 0) {
+                unlink(tmp);
+                Sys_Printf((char*)"Metal: could not save shader cache\n");
+            }
+        }
         _pShaderArchive->release();
         _pShaderArchive = nullptr;
     }
@@ -4793,7 +4883,8 @@ extern "C" void VID_Shutdown(void) {
         _pResidencySet = nullptr;
     }
     if (_pRTArgEncoder) { _pRTArgEncoder->release(); _pRTArgEncoder = nullptr; }
-    if (_pRTArgBuffer)  { _pRTArgBuffer->release();  _pRTArgBuffer  = nullptr; }
+    for (auto& buffer : rtArguments) if (buffer) { buffer->release(); buffer = nullptr; }
+    for (auto& target : benchTargets) if (target) { target->release(); target = nullptr; }
     if (_pRTFunction)   { _pRTFunction->release();   _pRTFunction   = nullptr; }
 
     // PostFX variant cache: release the specialized pipelines (but not the

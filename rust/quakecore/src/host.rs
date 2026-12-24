@@ -1212,7 +1212,10 @@ pub mod engine {
         scr_disabled_for_loading = 1; // true
 
         // Benchmarks override fullscreen, quality and other archived cvars.
-        if cls.state != CA_DEDICATED && COM_CheckParm(c"-timedemoexit".as_ptr()) == 0 {
+        if cls.state != CA_DEDICATED
+            && COM_CheckParm(c"-timedemoexit".as_ptr()) == 0
+            && COM_CheckParm(c"-mqbench".as_ptr()) == 0
+        {
             Host_WriteConfiguration();
         }
 

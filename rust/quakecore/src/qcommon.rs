@@ -22,10 +22,6 @@ pub static mut com_token: [c_char; 1024] = [0; 1024];
 extern "C" {
     static com_argc: c_int;
     static com_argv: *mut *mut c_char;
-    fn strlen(s: *const c_char) -> usize;
-    fn strcpy(d: *mut c_char, s: *const c_char) -> *mut c_char;
-    fn strncpy(d: *mut c_char, s: *const c_char, n: usize) -> *mut c_char;
-    fn strcat(d: *mut c_char, s: *const c_char) -> *mut c_char;
 }
 
 // ---- link list ops ----

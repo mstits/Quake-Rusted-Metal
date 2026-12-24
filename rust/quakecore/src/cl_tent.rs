@@ -93,7 +93,6 @@ extern "C" {
     fn Mod_ForName(name: *const c_char, crash: u32) -> *mut model_s;
 
     fn Con_Printf(fmt: *const c_char, ...);
-    fn Sys_Error(fmt: *const c_char, ...);
     fn IN_PlayExplosionHaptic(distance: f32);
     fn rand() -> c_int;
     fn sqrt(x: f64) -> f64;

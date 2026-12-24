@@ -137,6 +137,7 @@ extern "C" {
     fn CL_NextDemo();
     fn Host_ShutdownServer(crash: c_uint);
     fn SCR_BeginLoadingPlaque();
+    fn SCR_EndLoadingPlaque();
     fn Sys_Quit();
     fn Sys_FloatTime() -> f64;
     fn SV_DropClient(crash: c_uint);
@@ -413,6 +414,7 @@ pub unsafe extern "C" fn Host_Map_f() {
     Q_strncpy(name.as_mut_ptr(), Cmd_Argv(1), 63);
     SV_SpawnServer(name.as_ptr());
     if sv.active == 0 {
+        SCR_EndLoadingPlaque();
         return;
     }
 
@@ -606,6 +608,7 @@ pub unsafe extern "C" fn Host_Loadgame_f() {
     Con_Printf(c"Loading game from %s...\n".as_ptr(), name.as_ptr());
     let f = fopen(name.as_ptr(), c"r".as_ptr());
     if f.is_null() {
+        SCR_EndLoadingPlaque();
         Con_Printf(c"ERROR: couldn't open.\n".as_ptr());
         return;
     }
@@ -613,6 +616,7 @@ pub unsafe extern "C" fn Host_Loadgame_f() {
     let mut version: c_int = 0;
     fscanf(f, c"%i\n".as_ptr(), addr_of_mut!(version));
     if version != SAVEGAME_VERSION {
+        SCR_EndLoadingPlaque();
         fclose(f);
         Con_Printf(c"Savegame is version %i, not %i\n".as_ptr(), version, SAVEGAME_VERSION);
         return;
@@ -638,6 +642,8 @@ pub unsafe extern "C" fn Host_Loadgame_f() {
 
     SV_SpawnServer(mapname.as_ptr());
     if sv.active == 0 {
+        fclose(f);
+        SCR_EndLoadingPlaque();
         Con_Printf(c"Couldn't load map\n".as_ptr());
         return;
     }

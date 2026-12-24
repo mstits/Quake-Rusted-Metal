@@ -43,3 +43,6 @@ id1/
 /test_*.m
 /test_*.mm
 /a.out
+
+# Python test harnesses
+__pycache__/

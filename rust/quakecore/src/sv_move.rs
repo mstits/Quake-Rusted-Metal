@@ -41,7 +41,6 @@ extern "C" {
     fn SV_LinkEdict(ent: *mut edict_t, touch_triggers: c_uint);
     fn PF_changeyaw();
     // libc / libm — matched against C for byte-exact monster paths
-    fn rand() -> c_int;
     fn cos(x: f64) -> f64;
     fn sin(x: f64) -> f64;
 }

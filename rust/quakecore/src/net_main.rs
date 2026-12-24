@@ -41,8 +41,8 @@ const CA_DEDICATED: u32 = 0; // cls.state == ca_dedicated
 pub struct CvarT {
     name: *const c_char,
     string: *const c_char,
-    archive: c_int,
-    server: c_int,
+    archive: u32,
+    server: u32,
     value: f32,
     next: *mut CvarT,
 }
@@ -471,7 +471,6 @@ extern "C" {
     fn Cbuf_AddText(text: *const c_char);
     fn Cvar_RegisterVariable(v: *mut CvarT);
     fn Cvar_Set(name: *const c_char, value: *const c_char);
-    fn Cvar_SetValue(name: *const c_char, value: f32);
     fn Q_strcpy(dst: *mut c_char, src: *const c_char);
     fn Q_strcasecmp(a: *const c_char, b: *const c_char) -> c_int;
     fn Q_atoi(s: *const c_char) -> c_int;

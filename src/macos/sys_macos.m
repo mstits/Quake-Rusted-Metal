@@ -13,6 +13,12 @@
 @end
 
 static QuakeAppDelegate *appDelegate;
+static BOOL benchmark, offscreen;
+static CGSize benchSize;
+CGSize Sys_BenchmarkSize(void) { return benchSize; }
+extern void MQ_StartFrameStats(void);
+extern unsigned MQ_CompletedFrames(void);
+extern void MQ_ReportGPU(void);
 NSWindow *gameWindow = nil;
 static MTKView *g_mtkView = nil;
 qboolean isDedicated = false;
@@ -113,12 +119,15 @@ void* Sys_CreateWindow(int width, int height, void* pDevice) {
                                                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                                    backing:NSBackingStoreBuffered
                                                      defer:NO];
+  window.restorable = NO;
   [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
   [window setTitle:@"Quake (Metal)"];
   
   g_mtkView = [[MTKView alloc] initWithFrame:frame device:device];
   g_mtkView.colorPixelFormat = MTLPixelFormatBGRA8Unorm; // Must match MetalFX scaler output format
   g_mtkView.drawableSize = CGSizeMake(width, height);
+  // Only diagnostic runs need read access to the final composited drawable.
+  if (getenv("MQ_CAPTURE_DIR")) g_mtkView.framebufferOnly = NO;
   g_mtkView.paused = YES;
   g_mtkView.enableSetNeedsDisplay = NO;
   
@@ -136,12 +145,49 @@ void* Sys_CreateWindow(int width, int height, void* pDevice) {
   [container addSubview:g_mtkView];
   [window setContentView:container];
   [window setAcceptsMouseMovedEvents:YES];
-  [window makeKeyAndOrderFront:nil];
+  if (offscreen) {
+      CGFloat scale = MAX(1, NSScreen.mainScreen.backingScaleFactor);
+      benchSize = CGSizeMake(width * scale, height * scale);
+  } else if (benchmark) [window orderFront:nil];
+  else [window makeKeyAndOrderFront:nil];
   [window center];
   
   Sys_RegisterWindow(window);
   
   return (__bridge void*)g_mtkView.layer;
+}
+
+// Blit before presentation, including the indexed HUD and loading plaque.
+// Read back only after the GPU is done with this command buffer.
+void Sys_CaptureDrawable(void *command, void *drawable, int frame, int loading) {
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)command;
+    id<MTLTexture> texture = ((__bridge id<CAMetalDrawable>)drawable).texture;
+    NSUInteger w = texture.width, h = texture.height, stride = (w * 4 + 255) & ~255UL;
+    id<MTLBuffer> buffer = [texture.device newBufferWithLength:stride*h options:MTLResourceStorageModeShared];
+    if (!buffer) return;
+    NSString *path = [[NSString stringWithUTF8String:getenv("MQ_CAPTURE_DIR")]
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"%08d%@.png", frame, loading ? @"-loading" : @""]];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+               sourceSize:MTLSizeMake(w,h,1) toBuffer:buffer destinationOffset:0
+    destinationBytesPerRow:stride destinationBytesPerImage:stride*h];
+    [blit endEncoding];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.status != MTLCommandBufferStatusCompleted) return;
+        @autoreleasepool {
+            CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(buffer.contents,w,h,8,stride,space,
+                kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+            CGColorSpaceRelease(space);
+            if (!ctx) return;
+            CGImageRef image = CGBitmapContextCreateImage(ctx);
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (![png writeToFile:path atomically:YES]) NSLog(@"Could not save %@",path);
+            CGImageRelease(image);
+            CGContextRelease(ctx);
+        }
+    }];
 }
 
 void* Sys_GetNextDrawable(void* layer) {
@@ -341,10 +387,16 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     InitKeymap();
 
+    // The engine manages its own window and save games. AppKit's crash
+    // recovery prompt can otherwise block our manually pumped event loop.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"ApplePersistenceIgnoreState": @YES}];
     NSApplication *app = [NSApplication sharedApplication];
     appDelegate = [[QuakeAppDelegate alloc] init];
     [app setDelegate:appDelegate];
-    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    benchmark = [args containsObject:@"-mqbench"];
+    offscreen = benchmark && [args containsObject:@"-offscreen"];
+    [app setActivationPolicy:offscreen ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
     [app finishLaunching];
 
     quakeparms_t parms;
@@ -405,7 +457,7 @@ int main(int argc, char **argv) {
     // this runs after MQ_LoadSettings so SwiftUI @AppStorage takes precedence
     // when both exist (matches user expectation: the launcher is the UI).
     extern void MQBridge_SyncSettings(void);
-    MQBridge_SyncSettings();
+    if (!benchmark) MQBridge_SyncSettings();
 
     // Apply loaded settings to live cvars.
     extern void MQ_ApplySettings(void);
@@ -416,7 +468,9 @@ int main(int argc, char **argv) {
     // verify-sim harness, scripted servers) must not hide the user's cursor
     // or inject +mlook — it has no window and exits on its own.
     extern int COM_CheckParm(char *parm);
-    if (!COM_CheckParm("-dedicated")) {
+    if (benchmark) {
+      Cbuf_AddText("playdemo demo1\n");
+    } else if (!COM_CheckParm("-dedicated")) {
       extern void Cbuf_AddText(char *text);
       Cbuf_AddText("+mlook\n");
       CGDisplayHideCursor(kCGDirectMainDisplay);
@@ -424,11 +478,14 @@ int main(int argc, char **argv) {
     }
 
     double oldtime = Sys_FloatTime();
+    const double deadline = oldtime + 40.0;
+    double warmup = 0, start = 0;
+    unsigned firstFrame = 0;
     appDelegate.shouldKeepRunning = YES;
 
     while (appDelegate.shouldKeepRunning) {
       @autoreleasepool {
-        if (gameWindow && ![gameWindow isVisible]) {
+        if (!offscreen && gameWindow && ![gameWindow isVisible]) {
           appDelegate.shouldKeepRunning = NO;
           break;
         }
@@ -449,6 +506,10 @@ int main(int argc, char **argv) {
                                         inMode:NSDefaultRunLoopMode
                                        dequeue:YES];
             if (!event) break;
+            if (benchmark && event.type != NSEventTypeApplicationDefined) {
+                [app sendEvent:event];
+                continue;
+            }
           switch ([event type]) {
             case NSEventTypeKeyDown: {
               int k = MapKey([event keyCode]);
@@ -601,7 +662,7 @@ int main(int argc, char **argv) {
           static keydest_t _lastKeyDest = (keydest_t)-1;
           static BOOL _mouseGrabbed = NO;
           
-          BOOL shouldGrab = (key_dest == key_game)
+          BOOL shouldGrab = !benchmark && (key_dest == key_game)
                          && gameWindow
                          && [gameWindow isKeyWindow]
                          && [NSApp isActive];
@@ -631,6 +692,27 @@ int main(int argc, char **argv) {
         }
 
         Host_Frame(time);
+        // Match Metal-Quake's real-time demo1 workload and count completed
+        // GPU frames. Timedemo playback instead advances one packet per frame.
+        if (benchmark) {
+            if (newtime > deadline) Sys_Error("demo1 benchmark timed out");
+            if (!cls.demoplayback || cls.signon != SIGNONS) continue;
+            if (!warmup) warmup = newtime;
+            if (newtime - warmup < 1.0) continue;
+            if (!start) {
+                MQ_StartFrameStats();
+                firstFrame = MQ_CompletedFrames();
+                start = newtime;
+            } else if (newtime - start >= 8.0) {
+                unsigned frames = MQ_CompletedFrames() - firstFrame;
+                MQ_ReportGPU();
+                Sys_Printf("Benchmark demo1: %.1f fps, RT %.0f, quality %d, MetalFX %d, SVGF %.0f, volume %.2f\n",
+                    frames / (newtime - start), Cvar_VariableValue("vid_rtx"), MQ_GetSettings()->rt_quality,
+                    MQ_GetSettings()->metalfx_mode, Cvar_VariableValue("r_svgf"), Cvar_VariableValue("volume"));
+                break;
+            }
+            continue;
+        }
 
         // Refresh window title at most twice a second with current map +
         // smoothed FPS. Skips during menu/launcher states so the title
@@ -658,14 +740,14 @@ int main(int argc, char **argv) {
       }
     }
 
-    CGDisplayShowCursor(kCGDirectMainDisplay);
+    if (!benchmark) CGDisplayShowCursor(kCGDirectMainDisplay);
 
     // Persist current settings before Host_Shutdown — Host_Shutdown will
     // tear down the filesystem and zone allocator, making further I/O
     // unsafe. The launcher's @AppStorage is written by the SwiftUI side;
     // this ensures the engine-authoritative cvars also round-trip to disk.
     extern void MQ_SaveSettings(const char* path);
-    MQ_SaveSettings("id1/metal_quake.cfg");
+    if (!benchmark) MQ_SaveSettings("id1/metal_quake.cfg");
 
     Host_Shutdown();
   }

@@ -285,8 +285,11 @@ identical output, cheaper traversal.
 ## 3. Argument buffers for the RT dispatch
 
 The six RT device pointers (vertices, indices, triTexInfos, dynLights,
-instanceOffsets, emissiveTris) are encoded into a single argument buffer
-and bound at `[[buffer(5)]]`. Scalar uniforms (camera basis, time,
+instanceOffsets, emissiveTris) are encoded into the current frame's argument
+buffer and bound at `[[buffer(5)]]`. The CPU waits for a free frame slot
+before `BuildRTXWorld` writes the upload buffers. Each of the three slots
+owns its argument buffer so a later frame cannot change resource pointers
+while an earlier dispatch is reading them. Scalar uniforms (camera basis, time,
 rtQuality, underwaterFlag, emissiveCount, useReSTIR) stay as direct
 `setBytes` at their per-slot positions.
 
@@ -727,7 +730,7 @@ Swift concurrency directly.
 
 ```mermaid
 flowchart LR
-    Rust[rust/quakecore · 57 modules] --> Cargo["cargo build --release --features engine"]
+    Rust[rust/quakecore] --> Cargo["cargo build --release --features engine"]
     Cargo --> LibQC[libquakecore.a]
     Src[src/core 2 shims + src/macos] --> Clang[clang / clang++]
     Swift[MetalQuakeLauncher.swift] --> Swiftc[swiftc]
@@ -770,7 +773,7 @@ semantics test) are self-contained.
 
 Current coverage:
 
-| Test                  | Lines    | Catches                                      |
+| Test                  | Coverage | Catches                                      |
 | --------------------- | -------- | -------------------------------------------- |
 | `test_settings.cpp`   | 34 fields| `MQ_Save`/`MQ_Load` round trip + defaults    |
 | `test_addr.cpp`       | 4 cases  | `UDP_AddrCompare` semantics contract         |
@@ -785,28 +788,35 @@ The settings test caught a real regression: the fscanf loop in
 silently dropping every saved setting on load. The line-oriented `fgets`
 + comment-skip rewrite is what replaced it.
 
-Beyond this C-side harness, the C→Rust port carries the project's largest test
-surface — **27 differential parity suites** under `rust/difftest` that bit-compare
-each ported module against a frozen copy of its original C (`cd rust && cargo test
---release`). See the **Rust core migration** section above.
+The differential suites in `rust/difftest` compare Rust output with
+frozen C implementations. See [tests/README.md](tests/README.md) for
+those checks, audio playback tests and loading recovery.
 
 ### Performance measurement
 
-`tests/bench_timedemo.sh` runs unattended timedemo sweeps (per-demo
-mean/min/max/stdev over N runs), built on the `-timedemoexit` engine flag
-(quit as soon as the result line prints). It forces `+vid_fullscreen 1`,
-and that is load-bearing: **windowed presents go through the WindowServer
-compositor, which holds drawables to the panel's adaptive refresh cadence
-(~100 Hz)** — `nextDrawable` then paces the whole engine and every windowed
-run reads ~99 fps regardless of what the engine costs. A `sample` of a
-windowed timedemo showed 92% of main-thread time blocked there. Fullscreen
-presents directly and the numbers track engine throughput.
+`tests/benchmark.py` runs `-mqbench` in a temporary game directory.
+The host starts `demo1` and waits for sign-on and one second of warm-up.
+The eight-second average counts successful render command buffer
+completions per elapsed second. The render completion handler also records
+`GPUEndTime`. Sorting those timestamps gives the busiest one-second window
+and the median and 99th percentile intervals between completions.
+The Metal diagnostic totals include warm-up frames.
+
+Windowed runs acquire and present a drawable. Even with `vid_vsync 0`,
+`nextDrawable` may block while the compositor is using earlier frames.
+`-offscreen` uses one private render target per frame slot and skips
+presentation. Both paths run the RT, post-processing and HUD passes.
 
 ```sh
-./tests/bench_timedemo.sh                # 3 runs each of demo1/2/3
-MQ_BENCH_ARGS="+r_rt_split_blas 0" \
-  ./tests/bench_timedemo.sh 5 demo1     # A/B a cvar against the default
+python3 tests/benchmark.py high-res
+python3 tests/benchmark.py ultra --offscreen
+./tests/bench_timedemo.sh 3 demo1
 ```
+
+The classic fullscreen `timedemo` script measures playback speed with
+one demo message per host frame after sign-on. Pass `-benchstats` to the
+engine for the best 60-frame interval. The script extracts the overall
+FPS line separately from that optional peak.
 
 In-engine profiling: `host_speeds 1` (frame tot/server/gfx/snd + the
 per-60-frame `scr(avg/60)` present split), `r_gpuprofile 1` (BuildRTX
@@ -828,6 +838,7 @@ New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
 | `r_rt_split_blas`      | 1       | `vid_metal.cpp`                | Split world + entity BLAS with instance offsets (0 = legacy whole-scene BLAS) |
 | `r_gpuprofile`         | 0       | `vid_metal.cpp`                | 60-frame avg: BuildRTX phases + sem/drawable/encode/GPU split |
 | `r_restir`             | 0       | `vid_metal.cpp`                | ReSTIR DI over emissive world triangles                       |
+| `host_maxfps` | 0 client, 72 dedicated | `host.rs` | Frame cap in FPS. Zero uncaps the host. |
 | `vid_vsync`            | 0       | `vid_metal.cpp`                | `CAMetalLayer.displaySyncEnabled`                             |
 | `vid_fullscreen`       | 0       | `vid_metal.cpp`                | `-[NSWindow toggleFullScreen:]`                               |
 | `joy_gyro_enabled`     | 0       | `in_gamecontroller.mm`         | Add controller gyro deltas to view                            |

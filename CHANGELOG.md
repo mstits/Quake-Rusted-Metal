@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Loading and stability
+
+- Clear the loading plaque when a demo, save or map load fails. Skip the plaque when the demo list is empty.
+- Keep Metal ray-tracing arguments separate for each frame in flight. Fix texture usage and acceleration structure scratch allocations flagged by Metal validation.
+- Retain the shader archive until shutdown and replace the disk cache only after serialization succeeds.
+- Restore saved audio volume, handle DMA wraparound and add playback checks for Core Audio and PHASE.
+
+### Diagnostics
+
+- Add `tests/verify_loading.py` for map changes and a failed demo during reconnect. `MQ_CAPTURE_DIR` saves composited frames and loading plaques.
+- Add `tests/benchmark.py` for real-time windowed and offscreen FPS, GPU frame pacing and error counts. Classic `timedemo` now supports `-benchstats` for its best 60-frame interval.
+
 ### Performance
 
 - **Split BLAS is the default** (`r_rt_split_blas 1`) — the world BLAS builds once per map; per-frame GPU acceleration-structure work is only the small entity BLAS (refit in place on stable topology) plus a 2-instance IAS. The `r_gpuprofile` BuildRTX phase dropped **6.9 ms → 0.3 ms per frame** on e1m1. Required fixing a latent split-path shader bug (entity hits sampled world-triangle UVs: `indices[]`/`vertices[]` reads weren't instance-rebased, only `triTexInfos[]` was) and releasing the cached world BLAS on map change.

@@ -1,38 +1,40 @@
-# Quake: Rused Metal
+# Quake Rust Metal
 
-### A port of Quake to native Apple technologies.
+Maintained by [mstits](https://github.com/mstits).
 
-> *A technical proof of concept exploring the rebuilding of a classic rendering and input engine entirely on Apple-native frameworks.*
+A native Apple Silicon port of Quake built on [Metal-Quake](https://github.com/mstits/Metal-Quake).
+The game logic runs in Rust, with Metal ray tracing, MetalFX upscaling and
+Core Audio or PHASE for sound. The project began as a way to learn Rust
+by porting a working engine one subsystem at a time.
 
-> **About this repository — a Rust learning exercise.** This builds on [**Metal-Quake**](https://github.com/mstits/Metal-Quake) and extends it as another exercise to better learn Rust development: the engine's game logic (the server, physics, the QuakeC VM, the client, model/world code) is being incrementally ported from C to Rust and validated **bit-for-bit** against the C original by a differential test harness, while the Metal/Apple rendering layer described below stays intact.
-
-
-
+[Build and run](#build) · [FPS measurements](#performance) · [Tests and diagnostics](tests/README.md)
 
 https://github.com/user-attachments/assets/02becaa7-26ac-405a-abb8-07c354343af2
 
 
 ---
 
-## What This Is
+## Engine overview
 
-**Metal Quake** maps id Software's original 1996 Quake engine onto native Apple technologies. No SDL. No OpenGL. The C engine and Metal renderer carry no third-party dependencies; the Rust port adds one — `jemalloc` as the global allocator for the engine build.
-
-This is an **active work-in-progress** that acts as a testbed for Apple platform APIs inside of an existing C codebase.
-
-### Current State & Observations
-
-- **Rendering**: The Metal path tracer is the **sole world renderer** — the 1996 software rasterizer has been removed. BSP geometry and dynamic lights are path-traced in Metal, and the path tracer writes an RT depth texture (`_pRTDepthTexture`). Particles and sprites render in **dedicated Metal passes** (textured/colored billboards) depth-tested against that RT depth texture so they occlude against the ray-traced world correctly. The legacy 8-bit `vid.buffer` now carries **only the 2D overlay** — HUD, console, menu — drawn by the Rust `draw`/`sbar`/`console`/`screen` modules, and is composited over the path tracer by chroma-key. A hardware Mesh Shader (`MTL::MeshRenderPipelineDescriptor`) path exists for traditional rasterization of high-poly clusters.
-- **Parallel Encoding**: The main render loop utilizes `dispatch_apply` to split the encoding of heavy GPU compute tasks (Raytracing, Denoising) and Render tasks (Compositing, UI) across multiple Apple Silicon P-cores concurrently. Thread-safe GPU synchronization is handled via `MTLSharedEvent`.
-- **Input Robustness**: Mouse look exclusively relies on raw `CGEvent` deltas and programmatic cursor warping, forcefully establishing window focus to survive system-level event hijacking (such as `Cmd+Tab` or macOS screenshot overlays).
-- **Post-Processing**: 12-stage GPU fragment shader pipeline with CRT scanlines, Liquid Glass HUD, SSAO, EDR/HDR, ACES tonemapping, depth of field, bloom, and underwater warp — all hot-toggleable from the in-game Video Options menu.
-- **GPU Denoising**: `MPSImageGaussianBlur` (with bilateral à-trous fallback) runs entirely on the GPU against the RT output texture — no CPU round-trip. A trained Real-ESRGAN model is not yet loaded; the `MPSGraph` upscaler path currently performs bilinear 4× as a stand-in, ready to swap in trained weights without touching call sites.
+- **Rendering** uses Metal ray tracing for the world and separate, depth-tested passes for particles and sprites. The experimental mesh shader pipeline is disabled.
+- **Frame encoding** uses `dispatch_apply` to encode compute and compositing work in parallel. Each frame in flight gets its own ray-tracing argument buffer.
+- **Post-processing** includes CRT scanlines, Liquid Glass HUD, SSAO, EDR, ACES tone mapping, depth of field, bloom and underwater distortion.
+- **GPU denoising** uses a bilateral filter by default. Set `MQ_MPS_DENOISE=1` to try the MPS Gaussian blur.
+- **Audio** supports a Core Audio mixer and PHASE spatial playback. For silent output, check the launcher volume, the console `volume` value and any `autoexec.cfg` overrides. `MQ_AUDIO_TRACE=1` prints playback counters on exit.
 
 ---
 
 ## Rust Core Migration
 
-Alongside the Metal renderer, the engine's **game logic has been incrementally ported from C to Rust** — a parallel effort to learn Rust on a real, demanding codebase. The engine is now **almost entirely Rust**: **57 modules in `rust/quakecore`** compiled into `libquakecore.a` and linked into the *same* binary, validated **bit-for-bit** against the frozen C original by a differential test harness (**27 differential suites**, fuzzed and compared on `.to_bits()` equality). The C version of a module is retired only after its Rust replacement passes byte-exact parity. **Only 2 compiled core `.c` files remain** — `console.c` and `host.c`, the irreducible shims (the variadic `printf` families and `setjmp` landing pad that stable Rust can't express, forwarding to `#[no_mangle]` Rust helpers). The entire render front-end is Rust, ported parity-first: `r_light` (lighting), `r_part` (the particle system, rand-stream exact), `r_sprite` (frame groups + the 5-type billboard math), `r_sky` (the live half; the dead software compositors were deleted), `r_efrag` (static-entity fragment linking), and finally `r_main`+`r_misc` (frame setup, PVS marking, `R_RenderView` orchestration, and the shared render globals `vid_metal.cpp` links against) — each slice proven bit-exact against its frozen C over synthetic inputs before retirement. The platform LAN-driver table (`net_macos.c`) moved into Rust as `#[no_mangle]` statics — it was pure data whose function pointers already resolved to Rust.
+The Rust core builds as `libquakecore.a`. It includes the server, physics,
+QuakeC VM, networking, audio mixer, client and rendering front end. Three core
+C files remain in the build. `console.c`, `host.c` and `pr_exec.c` provide
+variadic functions and the `setjmp` recovery point. The platform layer
+handles Metal command encoding, macOS windows and device integration.
+
+The differential tests compare selected Rust functions with frozen C
+implementations using identical inputs. They cover specific behaviors,
+including floating-point bit patterns, particle randomness and sprite math.
 
 ```mermaid
 flowchart LR
@@ -41,7 +43,7 @@ flowchart LR
         Apple[Metal RT · PostFX · CoreAudio · net_apple UDP driver]
     end
 
-    subgraph Core[libquakecore.a — Rust · 57 modules]
+    subgraph Core[libquakecore.a — Rust]
         Sim[Server + physics<br/>sv_main / phys / move / user · world]
         Client[Client<br/>cl_main / parse / input / demo / tent]
         VM[QuakeC VM<br/>pr_exec · pr_edict · pr_cmds]
@@ -74,24 +76,22 @@ flowchart LR
 | beyond — spine + client + net + sound | `cmd`, `cvar`, `host`, `keys`, `console`, `draw`, `sbar`, `screen`, `view`, `menu`; the client (`cl_main`/`input`/`parse`/`demo`/`tent`); the net drivers (`net_main`/`dgrm`/`loop`/`vcr`); the whole sound system (`snd_dma`/`mix`/`mem`) | ✅ |
 | renderer — rasterizer kill | software rasterizer **deleted**; world rendered solely by the Metal path tracer; particles + sprites moved to dedicated Metal passes | ✅ |
 
-**What the port unlocks** (per [PLAN.md](PLAN.md)): a **memory-safe** engine — malicious `.bsp`/`.mdl`/`.wav`/packets and untrusted QuakeC become clean, bounds-checked errors instead of memory corruption; a **fearlessly parallel** simulation — the edict arena is now Rust-owned, and `SV_Move` collision scales **~14× across cores, bit-identical to single-threaded** (demo-safe — see [PIVOT.md](PIVOT.md)); and a **bounds-checked QuakeC VM** — untrusted mod bytecode and hostile program data terminate in clean, auditable errors (D-QC-1..6) instead of memory corruption. The Metal/Apple layer below stays native.
+See [PLAN.md](PLAN.md) for migration goals. The engine still uses unsafe Rust and native interfaces.
 
 ---
 
 ## Feature Status
 
-Features are categorized honestly:
-
-- **Shipped** — Compiled, linked, and actively running in the game loop every frame
-- **In Motion** — Built but disabled for stability, or partially integrated
-- **Planned** — Design intent only, not compiled into binary
+**Shipped** features are available in the build. Some require compatible
+hardware, optional assets or a console setting. **In Motion** marks
+experimental or disabled features.
 
 | Layer | Apple Framework | Status | What It Does |
 | --- | --- | --- | --- |
 | **Rendering** | Metal | Shipped | Metal device, texture pipeline, path-traced world + Metal particle/sprite passes, chroma-key compositor over a 2D overlay |
 | **Ray Tracing** | Metal RT | Shipped | BLAS from BSP geometry, RT intersection, dynamic GI + emissive surfaces |
 | **Post-Processing** | Metal Fragment | Shipped | CRT scanlines, Liquid Glass HUD, SSAO, EDR/HDR, ACES tonemapping, DoF, bloom |
-| **Upscaling** | MetalFX | Shipped | Temporal (640→1280, Halton jitter + RT depth/motion) — presented in the composite | 
+| **Upscaling** | MetalFX | Shipped | Temporal (640→1280, Halton jitter + RT depth/motion) — presented in the composite |
 | **Legacy Audio** | Core Audio | Shipped | Lock-free ring buffer, async pull model |
 | **Spatial Audio** | PHASE | Shipped | Physically-modeled sound with BSP triangle-mesh occluder, per-environment distance model (water/slime/lava/air), raw PCM float32 conversion |
 | **Mouse Input** | CGEvent | Shipped | Raw delta input, continuous cursor warping, robust focus survival |
@@ -100,20 +100,21 @@ Features are categorized honestly:
 | **Threading** | GCD | Shipped | `dispatch_apply` parallel command buffer encoding and BSP leaf marking |
 | **Networking** | Network.framework | Shipped | UDP driver with NWConnection/NWListener, Multipath UDP, per-packet sender endpoint extraction, pending-connection queue for `UDP_CheckNewConnections` |
 | **UI** | SwiftUI | Shipped | NSPanel launcher overlay, full settings bridge to engine cvars |
-| **Settings Sync** | UserDefaults | Shipped | Cross-syncs `@AppStorage` values to engine variables; all 28 struct fields round-trip to `id1/metal_quake.cfg` on engine start/stop |
+| **Settings Sync** | UserDefaults | Shipped | Cross-syncs `@AppStorage` values to engine variables; settings round-trip to `id1/metal_quake.cfg` on engine start/stop |
 | **SVGF Denoise** | Compute | Shipped | `r_svgf` cvar: mode 1 temporal reprojection, mode 2 full variance-guided (RG16F moments + R16F variance + dedicated `svgfVariance` kernel) |
 | **Frame Interpolation** | MetalFX | In Motion | `MTLFXFrameInterpolator` encode pass runs (`r_frameinterp`); the synthesized frame is not yet presented |
 | **BLAS Split** | Metal RT | Shipped | `r_rt_split_blas` cvar: world BLAS cached per map + entity BLAS per frame + 2-instance IAS with per-instance metadata offsets for correct TriTexInfo lookup |
 | **ReSTIR DI** | Compute | Shipped | `r_restir` cvar: CPU builds emissive-triangle list from 8×8 atlas-grid sampling; shader does 4-candidate RIS **plus temporal (motion-reprojected) and spatial (neighbor) reservoir reuse** persisted in ping-pong device buffers — true ReSTIR, converging with one shadow ray per pixel |
-| **Argument Buffers** | Metal | Shipped | 6 RT device pointers (vertices, indices, triTexInfos, dynLights, instanceOffsets, emissiveTris) wrapped in a single `MTLArgumentEncoder` buffer at slot 5 with per-resource `useResource:` annotation |
+| **Argument Buffers** | Metal | Shipped | 6 RT device pointers (vertices, indices, triTexInfos, dynLights, instanceOffsets, emissiveTris) encoded in a separate argument buffer for each frame in flight at slot 5 with per-resource `useResource:` annotation |
 | **PostFX Function Constants** | Metal | Shipped | 5 `[[function_constant]]` toggles (SSAO, CRT, Liquid Glass, chromatic aberration, high-contrast HUD); a settings-mask-keyed pipeline cache builds + selects the specialized variant each frame so disabled stages are dead-code-eliminated, not runtime-branched |
 | **GPU Denoising** | MPS / MPSGraph | Shipped | Bilateral à-trous (primary) + MPSImageGaussianBlur (opt-in via `MQ_MPS_DENOISE=1` env) |
 | **CoreML Upscaler** | MLModel + ANE | Shipped | `MLModel.modelWithContentsOfURL:` loads `MQ_RealESRGAN.mlmodelc` and runs on ANE at 320×240 baked input; MPSGraph (bilinear + unsharp conv) fallback for other sizes |
 | **MetalFX Temporal** | MetalFX | Shipped | 640×480 → 1280×960 upscale with Halton(2,3) jitter + RT depth + motion vectors |
 | **MTLResidencySet** | Metal | Shipped | macOS 15+ pins atlas + meshlet buffers as resident via `MQ_Residency.m` shim |
-| **Mesh Shaders** | Metal 3.1 | Shipped | High-poly BSP clustering with Object-Shader frustum culling + distance-based LOD |
+| **Mesh Shaders** | Metal 3.1 | In Motion | Experimental pipeline disabled for stability |
+
 | **BLAS Refit** | Metal RT | Shipped | `refitAccelerationStructure` on stable-topology frames (3-5× faster than rebuild) |
-| **Shader Caching** | MTLBinaryArchive | Shipped | Zero-stutter implicit caching; serialized to disk on `VID_Shutdown` |
+| **Shader Caching** | MTLBinaryArchive | Shipped | Write the pipeline archive to a temporary file and replace the cache on shutdown |
 | **Crash Reporting** | MetricKit | Shipped | `MXMetricManager` subscriber writes JSON payloads to `~/Library/Application Support/MetalQuake/` |
 | **SharePlay** | GroupActivities | Shipped | `QuakeGroupActivity: GroupActivity` with `MQSharePlayManager` observer; auto-`connect` on incoming session joins |
 | **Game Center** | GameKit | Shipped | Authentication sheet presented on the game window; achievement + leaderboard submission on intermission |
@@ -123,31 +124,38 @@ Features are categorized honestly:
 
 ## Performance
 
-Measure with the bench harness — it forces fullscreen, which matters:
-windowed presents go through the WindowServer compositor, which paces
-`nextDrawable` to the panel's adaptive refresh (~100 Hz), so every
-windowed timedemo reads ~99 fps regardless of engine cost.
-
 ```sh
-./tests/bench_timedemo.sh                              # 3 runs each of demo1/2/3
-MQ_BENCH_ARGS="+r_rt_split_blas 0" ./tests/bench_timedemo.sh 5 demo1   # A/B a cvar
+python3 tests/benchmark.py high-res
+python3 tests/benchmark.py ultra --offscreen
+python3 tests/benchmark.py low --offscreen
 ```
 
-Representative fullscreen results (M4, 640×480 internal RT → MetalFX
-temporal upscale, all effects active): **~150-175 fps** across
-demo1/demo2/demo3. The frame is presentation/GPU-latency bound — engine
-CPU cost per frame is ~0.3 ms (`r_gpuprofile 1` prints the full split:
-BuildRTX phases, semaphore/drawable waits, CPU encode, and true GPU time
-per command buffer).
+Apple M4 Max results in FPS, using the same game pack, Core Audio, a
+2560×1920 output target and uncapped rendering. The comparison uses
+[Metal-Quake c9af3c5](https://github.com/mstits/Metal-Quake/commit/c9af3c5)
+and this Rust build. The resolutions below are the internal ray-tracing sizes.
 
-Per-frame acceleration-structure work is the headline economy: the world
-BLAS is cached per map (`r_rt_split_blas 1`, the default), only the small
-entity BLAS refits per frame, and no CPU wait exists anywhere in the
-build path — the legacy whole-scene rebuild cost ~6.5-6.9 ms/frame of the
-same budget.
+| Mode | Metal-Quake median | Rust median | Metal-Quake peak | Rust peak |
+| --- | ---: | ---: | ---: | ---: |
+| Windowed, 1264×948, temporal MetalFX | 117.1 | 113.9 | 127 | 123 |
+| Offscreen, 960×720, temporal MetalFX and SVGF 2 | 393.7 | 468.3 | 454 | 510 |
+| Offscreen, 320×240, MetalFX off | 1,076.6 | 1,154.5 | 1,340 | 1,287 |
 
-> [!NOTE]
-> Benchmarks reflect the engine at full tilt: Path-Traced GI, Neural Denoising, MetalFX Temporal Upscaling, ACES Tonemapping, CRT Scanlines, and Parallel Command Encoding all active.
+The windowed results overlapped across trials. Rust had a larger advantage
+in the 960×720 offscreen test. These builds also differ in their rendering
+code, so the measurements cannot isolate the effect of the language port.
+
+Each profile runs `demo1` three times. After sign-on and a one-second
+warm-up, the benchmark counts completed Metal frames for eight seconds.
+The peak is the highest count in a rolling one-second window. Offscreen
+runs draw into private textures and skip presentation. Windowed results
+include drawable waits and can vary with macOS display pacing.
+
+For gameplay, enable `showfps 1`. Check `host_maxfps` and `vid_vsync` if
+a saved configuration limits the frame rate. Both default to zero on
+the client. Use `r_gpuprofile 1` for CPU and GPU timings. See the
+[benchmark guide](tests/README.md#metal-frame-rates) for the settings
+and the difference between real-time playback and `timedemo`.
 
 ---
 
@@ -178,7 +186,7 @@ flowchart TB
         Kernel[raytraceMain compute]
         SVGF[SVGF reproject + variance]
         Bilateral[Bilateral atrous]
-        MFX[MetalFX Temporal + Frame Interp]
+        MFX[MetalFX Temporal]
     end
 
     subgraph Passes[Metal billboard passes]
@@ -222,7 +230,7 @@ flowchart TB
     Ctrl --> Host
 ```
 
-Deep dives: `TECHNICAL.md` covers acceleration-structure topology,
+Deep dives: [TECHNICAL.md](TECHNICAL.md) covers acceleration-structure topology,
 SVGF data flow, argument buffers, ReSTIR DI, PHASE BSP occluder, the
 bridge/launcher design, and the complete cvar reference — each section
 has its own mermaid diagram.
@@ -232,15 +240,161 @@ has its own mermaid diagram.
 ## Build
 
 ```bash
-./build.sh
-open build/Quake.app
+./build.sh              # Build Rust core + C/Metal/Swift + link → Quake.app (single command, ~60s)
+open build/Quake.app    # Run the game
 ```
 
 **Requirements:**
-- Apple Silicon Mac (M1+)
-- macOS 14.0+ (Sonoma/Sequoia/Tahoe)
-- Xcode.app with Metal Toolchain: `xcodebuild -downloadComponent MetalToolchain`
-- `id1/pak0.pak` (user-provided — no game assets included)
+- **Apple Silicon Mac** (M1+; x86-64 will fail — see `mcpu=native` in `build.sh`)
+- **macOS 14.0+** (Sonoma/Sequoia/Tahoe)
+- **Xcode.app** with Metal Toolchain
+  ```bash
+  xcodebuild -downloadComponent MetalToolchain  # Ensures metal compiler is available
+  ```
+- **Rust** (installed via rustup, e.g. `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
+- **`id1/pak0.pak`** (user-provided; Quake 1 game assets not included in repo)
+
+**What `build.sh` does:**
+1. Compiles Rust core (`cargo build --release`) → `libquakecore.a`
+2. Compiles Metal shaders (`.metal` → `.metallib`) with `xcrun metal`
+3. Compiles C/C++/ObjC/Swift sources with clang/clang++/swiftc
+4. Links everything into a single `quake_metal` executable
+5. Creates `build/Quake.app` macOS app bundle with Info.plist
+6. Embeds `quake_rt.metallib` in Resources/
+
+The build is **incremental**: source changes trigger only their own recompilation; unchanged sources skip recompile.
+
+**To rebuild a specific component:**
+```bash
+(cd rust && cargo build --release)           # Rebuild Rust only
+xcrun metal -c src/macos/rt_shader.metal   # Rebuild Metal shaders only
+rm -rf build_obj && ./build.sh             # Full clean rebuild
+```
+
+**Troubleshooting build.sh:**
+- If Metal toolchain is not found: `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
+- If Rust build fails: `rustup update` and `cargo clean`
+- If linking fails: Ensure `metal-cpp` directory exists (`./download_metal_cpp.sh` if missing)
+
+## Testing & Validation
+
+Run from the repository root after building the app.
+
+```sh
+(cd rust && cargo test --workspace --release)
+(cd rust && cargo test -p quakecore --features engine --lib)
+./tests/run.sh
+./tests/verify_sim.sh
+python3 tests/verify_audio.py
+```
+
+The last two checks use your local game data. The simulation check compares
+serial and parallel state hashes. The audio check measures mixer output and
+PHASE playback events. See [tests/README.md](tests/README.md) for screenshot
+capture and loading-screen diagnostics.
+
+---
+
+## Project Structure
+
+```text
+Quake-Rust-Metal/
+├── src/core/                     # id Tech 1 engine core — C sources and headers
+│                                 # only 3 compiled: console.c, host.c, pr_exec.c (variadic shims)
+├── rust/                         # Rust core — compiled into libquakecore.a
+│   ├── quakecore/                #   spine · sim · client · QuakeC VM · net · sound · parsers · render front-end
+│   ├── difftest/                 #   differential parity harness — frozen C vs Rust
+│   └── bench/                    #   parallel-sim benchmark (SV_Move scaling validation)
+├── src/macos/                    # Apple platform layer + FFI shims (32 files)
+│   ├── Rendering & PostFX:
+│   │   ├── vid_metal.cpp/.hpp    # Metal device, textures, pipeline lifecycle
+│   │   ├── Metal_Renderer_Main.cpp  # Settings orchestration
+│   │   ├── rt_shader.metal       # RT intersection + GI compute kernel
+│   │   ├── MQ_MeshShaders.metal  # Experimental clustering (disabled)
+│   │   ├── MQ_LiquidGlass.metal  # Refractive HUD compositor
+│   │   └── MQ_CoreML.m           # SVGF + bilateral denoise + CoreML upscaler
+│   ├── Engine Frame & Simulation:
+│   │   ├── sys_macos.m           # macOS event loop + system layer
+│   │   ├── host_native.c         # Platform glue (version string, settings dump)
+│   │   ├── Metal_Settings.h      # Struct definition for live settings
+│   │   └── MetalQuakeBridge.h/.m # Bridge between launcher + engine
+│   ├── Input & Haptics:
+│   │   ├── Sys_Tahoe_Input.mm    # Unified mouse/keyboard/controller input
+│   │   └── in_gamecontroller.mm  # GameController + DualSense + Core Haptics
+│   ├── Audio:
+│   │   ├── snd_coreaudio.cpp/.hpp  # Core Audio ring buffer (lock-free)
+│   │   └── MQ_PHASE_Audio.m      # PHASE spatial audio + dynamic float32
+│   ├── Graphics Bridges:
+│   │   ├── mq_particles.c/.h     # CPU→GPU staging for particle pass
+│   │   └── mq_sprites.c/.h       # CPU→GPU staging for sprite pass
+│   ├── Networking & Integration:
+│   │   ├── net_apple.cpp         # Network.framework UDP driver (Multipath)
+│   │   ├── GCD_Tasks.m/.h        # dispatch_apply utilities
+│   │   ├── MQ_Ecosystem.m        # Game Center + SharePlay + Accessibility
+│   │   ├── MQ_FrameInterp.m      # MetalFX Frame Interpolation (macOS 15+)
+│   │   └── MQ_Residency.m        # MTLResidencySet pinning (macOS 15+)
+│   ├── FFI Shims (variadic wrappers, not Rust-expressible):
+│   │   ├── com_va.c              # vsprintf forwarding
+│   │   ├── pr_runerror.c         # Error reporter forwarding
+│   │   └── d_stubs.c             # Stub device layer (software raster deleted)
+│   ├── Headers & Utilities:
+│   │   ├── circlebuffer.hpp      # Lock-free ring buffer template
+│   │   └── MetalQuakeLauncher.swift  # SwiftUI launcher overlay
+│
+├── metal-cpp/                    # Vendored Apple metal-cpp headers
+├── tests/                        # Test suite
+│   ├── benchmark.py             # Real-time demo1 GPU measurements
+│   ├── verify_loading.py        # Level changes and aborted loading
+│   ├── verify_audio.py          # Core Audio and PHASE playback
+│   ├── bench_timedemo.sh        # Fullscreen benchmark (demo1/2/3 A/B testing)
+│   └── verify_sim.sh            # Deterministic parallel-sim gate
+├── build.sh                      # Single-command build (clang, arm64) → build/Quake.app
+│                                 # Compiles Rust + C/C++/ObjC + Metal shaders
+└── id1/                          # Game data directory (user-provided pak0.pak)
+```
+
+---
+
+## Running & Configuration
+
+**Game execution:**
+```bash
+./build/Quake.app/Contents/MacOS/Quake        # Direct CLI (skips launcher)
+open build/Quake.app                          # Via launcher (preferred)
+open build/Quake.app --args +map start    # Direct with console args
+```
+
+**Console commands:**
+- **`mq_info`** — dumps hardware + feature state (M4, GPU name, supported frameworks, current settings)
+- **`dumpcvars`** — lists every registered cvar with current value
+- **`map <name>`** — load a level (e.g. `+map dm4` at launch)
+
+**Environment variables (set before launching):**
+```bash
+# Denoise backend selection (mutually exclusive)
+MQ_MPS_DENOISE=1                      # Use MPSImageGaussianBlur (instead of default bilateral)
+
+# Code signing (if using a real identity instead of ad-hoc)
+MQ_SIGN_IDENTITY="Developer ID Application: Your Name"   # Custom code signing on build
+
+# Profiling
+MQ_BENCH_ARGS="+r_rt_split_blas 0"    # Benchmark cvar A/B test
+```
+
+**Configuration persistence:**
+- The SwiftUI launcher syncs settings via `@AppStorage` ↔ `id1/metal_quake.cfg`
+- In-game Video Options menu mirrors all toggles live
+- Settings load on engine startup, save on engine shutdown
+- Manual edit: `id1/metal_quake.cfg` (loaded before game start)
+
+> [!CAUTION]
+> This repository contains **no proprietary game assets**. You must provide your own `id1/pak0.pak` in the root.
+>
+> Compatible with **Quake 1 pak0.pak** (1996 release). Place it in `id1/` before building.
+>
+> The engine needs this file to start. Check the working directory if it cannot find `gfx.wad`.
+
+---
 
 ## New Cvars
 
@@ -249,7 +403,7 @@ Beyond Quake's classic console variables, the Apple Silicon port adds:
 | Cvar | Default | Description |
 |---|---|---|
 | `vid_rtx` | 1 | Toggle path-traced world |
-| `sv_parallel` | 1 | 0 serial · 1 hybrid parallel sim (default; gated by `tests/verify_sim.sh`) · 2 hybrid + per-frame serial-vs-parallel self-check |
+| `sv_parallel` | 1 | 0 serial · 1 hybrid parallel sim (default) · 2 hybrid + per-frame serial-vs-parallel self-check |
 | `sv_statehash` | 0 | Per-frame deterministic sim checksum (`STATEHASH` lines); 2 adds per-entity `EDUMP` |
 | `sv_simframes` | 0 | Self-terminate a scripted run after N hashed frames (verify-sim harness) |
 | `sv_debris` | 0 | QC bounce entities coming to rest leave permanent engine-owned debris chunks, simulated by the parallel set |
@@ -265,60 +419,11 @@ Beyond Quake's classic console variables, the Apple Silicon port adds:
 | `joy_gyro_yaw` | 30.0 | Gyro yaw sensitivity |
 | `joy_gyro_pitch` | 20.0 | Gyro pitch sensitivity |
 | `joy_sensitivity` | 1.0 | Global stick / gyro sensitivity scale |
+| `host_maxfps` | 0 client, 72 dedicated | Frame limit in FPS. Zero removes the cap. |
+| `vid_vsync` | 0 | Synchronize presentation to the display. |
 | `showfps` | 0 | Top-right FPS overlay (0.25 s smoothing window) |
 
-Console commands: **`mq_info`** dumps hardware + feature state,
-**`dumpcvars`** lists every registered cvar.
-
-Environment: **`MQ_MPS_DENOISE=1`** opts into the GPU Gaussian denoise
-path over the default bilateral à-trous. **`MQ_SIGN_IDENTITY="Developer
-ID Application: …"`** selects a real code-signing identity instead of
-the ad-hoc `-` that `build.sh` uses by default.
-
-The in-game Video Options menu exposes the main toggles live; the
-SwiftUI launcher mirrors the full set via `@AppStorage` and writes
-`id1/metal_quake.cfg` on Apply.
-
-> [!CAUTION]
-> This repository contains **no proprietary game assets**. You must provide your own `id1/pak0.pak`.
-
 ---
-
-## Project Structure
-
-```text
-Metal_Quake/
-├── src/core/                     # id Tech 1 engine core — only 2 compiled .c files left (the console + host shims); the rest stay on disk as the diff-test reference
-├── rust/                         # Rust port — links into the same binary as libquakecore.a
-│   ├── quakecore/                #   ~51 ported engine modules (spine · sim · client · QuakeC VM · net · sound · parsers)
-│   ├── difftest/                 #   differential parity harness — frozen C reference vs Rust
-│   └── bench/                    #   parallel-sim benchmark (SV_Move ~14× across cores)
-├── src/macos/                    # Apple platform layer + variadic/setjmp shims (32 files)
-│   ├── sys_macos.m               # macOS system layer + event loop
-│   ├── vid_metal.cpp             # Metal rendering, PostFX pipeline, 12-item menu, GCD parallel dispatch
-│   ├── mq_particles.c            # CPU→GPU bridge for the Metal particle pass
-│   ├── mq_sprites.c              # CPU→GPU bridge for the Metal sprite pass
-│   ├── d_stubs.c                 # no-op D_* device layer (software raster deleted)
-│   ├── com_va.c / pr_runerror.c # variadic vsprintf shims (not stable-Rust expressible)
-│   ├── host_native.c            # platform-glue host functions forwarding to Rust
-│   ├── rt_shader.metal           # RT intersection + GI compute kernel
-│   ├── Metal_Renderer_Main.cpp   # Settings init/save/load lifecycle
-│   ├── Metal_Settings.h          # MetalQuakeSettings struct definition
-│   ├── MQ_MeshShaders.metal      # Object/mesh/fragment pipeline (M3+)
-│   ├── MQ_LiquidGlass.metal      # Refractive glass compositor
-│   ├── MQ_PHASE_Audio.m          # PHASE spatial audio with dynamic float32 buffers
-│   ├── MQ_CoreML.m               # MPSGraph denoiser + upscaler
-│   ├── MQ_Ecosystem.m            # Game Center + SharePlay + Accessibility
-│   ├── MetalQuakeLauncher.swift  # SwiftUI launcher
-│   ├── net_apple.cpp             # Network.framework UDP driver (Multipath)
-│   ├── snd_coreaudio.cpp         # Core Audio ring buffer
-│   ├── in_gamecontroller.mm      # GameController + DualSense Adaptive Triggers + Core Haptics
-│   ├── GCD_Tasks.m               # Parallel dispatch utilities
-│   └── Sys_Tahoe_Input.mm        # Unified input architecture
-├── metal-cpp/                    # Vendored Apple metal-cpp headers
-├── build.sh                      # Single-command build (clang, arm64) → build/Quake.app
-└── id1/                          # Game data (user-provided)
-```
 
 ## Controller Mapping
 

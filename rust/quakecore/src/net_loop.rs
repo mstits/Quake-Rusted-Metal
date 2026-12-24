@@ -167,7 +167,7 @@ mod engine {
         static sv: server_t;
         static svs: server_static_t;
         static cls: client_static_t;
-        fn NET_NewQSocket() -> *mut QSocket;
+        fn NET_NewQSocket() -> *mut crate::ffi::qsocket_s;
         fn Con_Printf(fmt: *const c_char, ...);
         fn Sys_Error(fmt: *const c_char, ...);
         fn Q_strcmp(a: *const c_char, b: *const c_char) -> i32;
@@ -220,7 +220,7 @@ mod engine {
         LOCALCONNECTPENDING = true;
 
         if LOOP_CLIENT.is_null() {
-            LOOP_CLIENT = NET_NewQSocket();
+            LOOP_CLIENT = NET_NewQSocket().cast();
             if LOOP_CLIENT.is_null() {
                 Con_Printf(c"Loop_Connect: no qsocket available\n".as_ptr());
                 return null_mut();
@@ -232,7 +232,7 @@ mod engine {
         (*LOOP_CLIENT).can_send = 1;
 
         if LOOP_SERVER.is_null() {
-            LOOP_SERVER = NET_NewQSocket();
+            LOOP_SERVER = NET_NewQSocket().cast();
             if LOOP_SERVER.is_null() {
                 Con_Printf(c"Loop_Connect: no qsocket available\n".as_ptr());
                 return null_mut();

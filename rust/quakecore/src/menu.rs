@@ -592,7 +592,7 @@ extern "C" {
     fn Draw_Pic(x: c_int, y: c_int, pic: *mut qpic_t);
     fn Draw_TransPic(x: c_int, y: c_int, pic: *mut qpic_t);
     fn Draw_TransPicTranslate(x: c_int, y: c_int, pic: *mut qpic_t, translation: *mut u8);
-    fn Draw_CachePic(path: *mut c_char) -> *mut qpic_t;
+    fn Draw_CachePic(path: *const c_char) -> *mut qpic_t;
     fn Draw_ConsoleBackground(lines: c_int);
     fn Draw_FadeScreen();
 
@@ -614,7 +614,7 @@ extern "C" {
     fn SCR_ModalMessage(text: *mut c_char) -> c_int;
 
     // sound (snd_dma.rs)
-    fn S_LocalSound(sound: *mut c_char);
+    fn S_LocalSound(sound: *const c_char);
     fn S_ExtraUpdate();
 
     // net.c

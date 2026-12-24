@@ -60,10 +60,10 @@ pub struct ChannelT {
 /// `cvar_t` — a console variable.
 #[repr(C)]
 pub struct CvarT {
-    pub name: *mut c_char,
-    pub string: *mut c_char,
-    pub archive: i32,
-    pub server: i32,
+    pub name: *const c_char,
+    pub string: *const c_char,
+    pub archive: u32,
+    pub server: u32,
     pub value: f32,
     pub next: *mut CvarT,
 }

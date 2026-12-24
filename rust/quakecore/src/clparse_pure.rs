@@ -1949,6 +1949,3 @@ pub unsafe fn run_and_dump(st: &mut ClParseState) -> Vec<u8> {
     cl_parse_server_message(st);
     dump_state(st)
 }
-
-
-

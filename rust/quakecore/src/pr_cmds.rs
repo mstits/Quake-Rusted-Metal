@@ -132,7 +132,6 @@ extern "C" {
     fn va(fmt: *const c_char, ...) -> *mut c_char;
     // libc / libm  (sqrt/atan2/floor/ceil/fabs moved to pr_cmds_pure with the
     // math builtins that used them)
-    fn rand() -> c_int;
     fn cos(x: f64) -> f64;
     fn sin(x: f64) -> f64;
     fn strcat(d: *mut c_char, s: *const c_char) -> *mut c_char;

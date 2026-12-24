@@ -48,7 +48,6 @@ const HOSTCACHESIZE: c_int = 8;
 const NETFLAG_LENGTH_MASK: c_uint = 0x0000ffff;
 const NETFLAG_DATA: c_uint = 0x00010000;
 const NETFLAG_ACK: c_uint = 0x00020000;
-const NETFLAG_NAK: c_uint = 0x00040000;
 const NETFLAG_EOM: c_uint = 0x00080000;
 const NETFLAG_UNRELIABLE: c_uint = 0x00100000;
 const NETFLAG_CTL: c_uint = 0x80000000;
@@ -350,10 +349,8 @@ extern "C" {
     fn COM_CheckParm(parm: *const c_char) -> c_int;
     fn Q_strcpy(dst: *mut c_char, src: *const c_char);
     fn Q_strncpy(dst: *mut c_char, src: *const c_char, count: c_int);
-    fn Q_strcat(dst: *mut c_char, src: *const c_char);
     fn Q_strcmp(a: *const c_char, b: *const c_char) -> c_int;
     fn Q_strcasecmp(a: *const c_char, b: *const c_char) -> c_int;
-    fn Q_strlen(s: *const c_char) -> c_int;
     fn Q_memcpy(dst: *mut c_void, src: *const c_void, count: c_int);
     fn SV_ClientPrintf(fmt: *const c_char, ...);
     fn SCR_UpdateScreen();

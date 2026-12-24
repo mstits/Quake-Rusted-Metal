@@ -274,11 +274,11 @@ pub mod engine {
         fn Draw_Pic(x: c_int, y: c_int, pic: *mut qpic_t);
         fn Draw_TransPic(x: c_int, y: c_int, pic: *mut qpic_t);
         fn Draw_Character(x: c_int, y: c_int, num: c_int);
-        fn Draw_String(x: c_int, y: c_int, str_: *mut c_char);
+        fn Draw_String(x: c_int, y: c_int, str_: *const c_char);
         fn Draw_Fill(x: c_int, y: c_int, w: c_int, h: c_int, c: c_int);
         fn Draw_TileClear(x: c_int, y: c_int, w: c_int, h: c_int);
-        fn Draw_PicFromWad(name: *mut c_char) -> *mut qpic_t;
-        fn Draw_CachePic(path: *mut c_char) -> *mut qpic_t;
+        fn Draw_PicFromWad(name: *const c_char) -> *mut qpic_t;
+        fn Draw_CachePic(path: *const c_char) -> *mut qpic_t;
         fn M_DrawPic(x: c_int, y: c_int, pic: *mut qpic_t);
 
         fn Cmd_AddCommand(name: *const c_char, function: Xcommand);

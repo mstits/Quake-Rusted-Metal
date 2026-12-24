@@ -19,7 +19,6 @@ use core::ptr::{addr_of, addr_of_mut};
 // bindgen cls.demofile field is *mut crate::ffi::FILE; df() casts it across.
 type FILE = c_void;
 
-const MAX_MSGLEN: c_int = 32000;
 const SIGNONS: c_int = 4;
 const SVC_NOP: c_int = 1;
 const SVC_DISCONNECT: c_int = 2;
@@ -46,8 +45,10 @@ extern "C" {
     fn NET_GetMessage(sock: *mut c_void) -> c_int;
     fn CL_Disconnect();
     fn COM_CheckParm(parm: *const c_char) -> c_int;
-    fn Host_ShutdownServer(crash: c_int);
+    fn Host_ShutdownServer(crash: c_uint);
     fn Sys_Quit();
+    fn Sys_FloatTime() -> f64;
+    fn SCR_EndLoadingPlaque();
     fn COM_FOpenFile(filename: *const c_char, file: *mut *mut FILE) -> c_int;
     fn COM_DefaultExtension(path: *mut c_char, extension: *const c_char);
     fn Cmd_Argc() -> c_int;
@@ -68,7 +69,6 @@ extern "C" {
     fn fflush(f: *mut FILE) -> c_int;
     fn getc(f: *mut FILE) -> c_int;
     fn sprintf(buf: *mut c_char, fmt: *const c_char, ...) -> c_int;
-    fn strcpy(d: *mut c_char, s: *const c_char) -> *mut c_char;
     fn strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char;
     fn atoi(s: *const c_char) -> c_int;
 }
@@ -87,6 +87,7 @@ pub unsafe extern "C" fn CL_StopPlayback() {
     cls.demoplayback = 0;
     cls.demofile = core::ptr::null_mut();
     cls.state = CA_DISCONNECTED;
+    if cls.signon < SIGNONS { SCR_EndLoadingPlaque(); }
 
     if cls.timedemo != 0 {
         CL_FinishTimeDemo();
@@ -116,6 +117,9 @@ pub unsafe extern "C" fn CL_GetMessage() -> c_int {
                     return 0; // already read this frame's message
                 }
                 cls.td_lastframe = host_framecount;
+                if let Some(window) = (*addr_of_mut!(BENCH)).as_mut() {
+                    window.record(Sys_FloatTime());
+                }
                 // if this is the second frame, grab the real td_starttime so the
                 // bogus time on the first frame doesn't count
                 if host_framecount == cls.td_startframe + 1 {
@@ -283,6 +287,7 @@ pub unsafe extern "C" fn CL_PlayDemo_f() {
     COM_FOpenFile(name.as_ptr(), addr_of_mut!(cls.demofile) as *mut *mut FILE);
     if cls.demofile.is_null() {
         Con_Printf(c"ERROR: couldn't open.\n".as_ptr());
+        SCR_EndLoadingPlaque();
         cls.demonum = -1; // stop demo loop
         return;
     }
@@ -322,6 +327,46 @@ pub unsafe extern "C" fn CL_PlayDemo_f() {
     }
 }
 
+// Timedemos read one message per frame after sign-on. Measure consecutive
+// frames on the monotonic clock, independent of the simulation time clamp.
+struct FrameWindow {
+    times: [f64; 60],
+    count: usize,
+    peak: f64,
+}
+impl Default for FrameWindow {
+    fn default() -> Self {
+        Self { times: [0.0; 60], count: 0, peak: 0.0 }
+    }
+}
+impl FrameWindow {
+    fn record(&mut self, now: f64) {
+        let n = self.times.len();
+        let slot = self.count % n;
+        let elapsed = now - self.times[slot];
+        if self.count >= n && elapsed > 0.0 {
+            self.peak = self.peak.max(n as f64 / elapsed);
+        }
+        self.times[slot] = now;
+        self.count += 1;
+    }
+}
+
+// Like cls.timedemo, accessed exclusively on the host thread.
+static mut BENCH: Option<FrameWindow> = None;
+
+#[test]
+fn peak_requires_sixty_complete_intervals() {
+    let mut window = FrameWindow::default();
+    for i in 0..60 { window.record(i as f64 / 120.0); }
+    assert_eq!(window.peak, 0.0);
+    window.record(0.5);
+    assert_eq!(window.peak, 120.0);
+    for i in 1..=60 { window.record(0.5 + i as f64 / 240.0); }
+    window.record(2.0);
+    assert_eq!(window.peak, 240.0);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn CL_FinishTimeDemo() {
     cls.timedemo = 0;
@@ -338,6 +383,12 @@ pub unsafe extern "C" fn CL_FinishTimeDemo() {
         time as f64,
         (frames as f32 / time) as f64,
     );
+
+    if let Some(window) = (*addr_of_mut!(BENCH)).take() {
+        if window.peak > 0.0 {
+            Con_Printf(c"timedemo peak (60 frames): %.1f fps\n".as_ptr(), window.peak);
+        }
+    }
 
     // -timedemoexit: scripted benchmark mode (tests/bench_timedemo.sh). Quit
     // directly — Host_Quit_f would pop the confirm menu in-game and the
@@ -360,6 +411,12 @@ pub unsafe extern "C" fn CL_TimeDemo_f() {
     }
 
     CL_PlayDemo_f();
+    if cls.demoplayback == 0 { return; }
+    BENCH = if COM_CheckParm(c"-benchstats".as_ptr()) != 0 {
+        Some(FrameWindow::default())
+    } else {
+        None
+    };
 
     // cls.td_starttime will be grabbed at the second frame of the demo, so all
     // the loading time doesn't get counted

@@ -1,10 +1,6 @@
-# Metal Quake Tests
+# Quake Rust Metal tests
 
-Minimal test harness for the Metal Quake engine. Tests live as plain C
-programs in this directory rather than a linked XCTest bundle, because
-the engine itself is not a static library — it compiles into the
-executable. Each test file declares its own `main()` and exercises a
-narrow slice of engine behavior by linking against the same sources.
+Run the C++ checks from the repository root. Each links the relevant engine sources into a standalone test program.
 
 ## Running
 
@@ -51,45 +47,86 @@ streams must diff empty: parallelism must not change observable results
 ([PIVOT.md](../PIVOT.md)). On divergence, rerun with `+sv_statehash 2` for the
 per-entity `EDUMP` that pinpoints the first diverging edict.
 
-## bench-timedemo — repeatable fps measurement
+## Metal frame rates
+
+Build the app first and put your own `pak0.pak` in `id1/`. Run from the repository root.
 
 ```sh
-./tests/bench_timedemo.sh                 # 3 runs each of demo1/2/3
-./tests/bench_timedemo.sh 5 demo1         # 5 runs of demo1
-MQ_BENCH_ARGS="+r_rt_split_blas 0" ./tests/bench_timedemo.sh   # A/B a cvar
+python3 tests/benchmark.py high-res
+python3 tests/benchmark.py ultra --offscreen
+python3 tests/benchmark.py medium --offscreen --runs 1
+python3 tests/benchmark.py low --offscreen
 ```
 
-Runs each demo N times through `timedemo` with `-timedemoexit` (the engine
-quits when the result line prints, so sweeps run unattended) and reports
-per-demo mean/min/max/stdev. **Fullscreen is forced** — windowed presents
-go through the WindowServer compositor, which paces `nextDrawable` to the
-panel's adaptive refresh (~100 Hz), so windowed timedemos read ~99 fps
-regardless of engine cost. Compare means against the run-to-run spread;
-GPU power states make single runs noisy. Per-run fps values land in
-`/tmp/mq_bench_timedemo/<demo>.txt` for diffing across builds.
+| Profile | Internal resolution | RT quality | MetalFX | SVGF |
+| --- | --- | --- | --- | --- |
+| high-res | 1264×948 | 4 | temporal | 0 |
+| ultra | 960×720 | 4 | temporal | 2 |
+| medium | 640×480 | 2 | off | 0 |
+| low | 320×240 | 1 | off | 0 |
 
-For the in-engine breakdown, run with `+r_gpuprofile 1` (BuildRTX phase
-split + semaphore/drawable/encode/GPU times) or `+host_speeds 1`.
+The script creates a temporary game directory for each trial, links the
+same pack and bypasses saved launcher overrides. It requests Core Audio at
+volume 0.522, split BLAS, ReSTIR off, VSync off and no host frame cap.
+`--binary` selects another compatible `-mqbench` executable for comparisons.
+Check the printed target and internal texture sizes before comparing machines.
+
+The engine plays `demo1` at normal speed, waits one second after sign-on,
+then measures eight seconds of GPU completions. The summary gives the median
+of the run averages and the best rolling second. Pacing uses GPU completion
+timestamps. The p99 interval highlights long gaps between frames. A run fails
+on a process error, a settings mismatch, missing RT passes or GPU errors.
+
+Use the default windowed mode for presentation. Keep the window visible.
+`--offscreen` renders to private textures of the same output size. It
+measures throughput without waiting for a drawable or presenting to a display.
+Leave validation and screenshot capture off for performance comparisons.
+
+### Classic timedemo
+
+```sh
+./tests/bench_timedemo.sh 3 demo1
+MQ_BENCH_ARGS="+r_rt_split_blas 0" ./tests/bench_timedemo.sh 5 demo1
+```
+
+This script requests fullscreen and reports the mean, range and standard
+deviation in FPS. Results are saved under `/tmp/mq_bench_timedemo/`.
+Classic `timedemo` advances demo messages as quickly as possible. Its
+`-benchstats` peak covers 60 consecutive host frames. Use `-mqbench` for
+the GPU comparisons above.
+
+## Loading and screenshots
+
+```sh
+METAL_DEVICE_WRAPPER_TYPE=1 python3 tests/verify_loading.py
+```
+
+This opens two game sessions with temporary game directories. The first
+loads `start`, `e1m1` and `e1m2`. The second interrupts a reconnect with
+a missing demo. Both must resume drawing, complete sign-on and finish
+`demo1`. Each session saves a log and PNGs under `build/`. Review the
+`-loading.png` captures alongside the following numbered frames. The
+recovery run should show the console error before returning to gameplay.
+
+For a short manual capture, run
+
+```sh
+mkdir -p build/screenshots
+MQ_CAPTURE_DIR="$PWD/build/screenshots" build/Quake.app/Contents/MacOS/Quake \
+  -basedir . -nocdaudio -timedemoexit +timedemo demo1
+```
+
+The capture hook copies the composited Metal drawable with the HUD every
+240 host frames and on loading plaques. It writes full-size PNGs until exit.
+Use a fresh directory to avoid overwriting earlier captures.
 
 ## Rust differential harness
 
-The C→Rust port (see [`../PLAN.md`](../PLAN.md)) carries the project's largest test
-surface under [`../rust/difftest`](../rust/difftest): **27 differential suites**
-that compile a frozen copy of each ported module's original C (`cref/*_ref.c`, built
-with `-ffp-contract=off`) alongside the Rust port, fuzz both, and assert
-**bit-for-bit** equality on `.to_bits()`. The port is now ~95% done (~57 modules in
-`rust/quakecore`; only 2 compiled core `.c` files remain), and a module's C is
-retired from `build.sh` only once its suite is green. Run with:
-
 ```sh
-cd rust && cargo test --release
+(cd rust && cargo test --workspace --release)
+(cd rust && cargo test -p quakecore --features engine --lib)
 ```
 
-## What's not covered
-
-- Graphics / Metal pipeline — requires a live Metal device
-- PHASE spatial audio — requires PHASE framework at runtime
-- Game-loop / Host_Frame — requires mocked BSP data
-
-Those would need the harness to pull in the whole `src/macos/` stack,
-which we avoid to keep tests fast and hermetic.
+The [differential tests](../rust/difftest) exercise Rust implementations
+alongside frozen C code with identical inputs. Engine-feature tests also
+cover integration logic omitted from the default library build.

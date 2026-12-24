@@ -24,7 +24,6 @@ use core::ptr::{addr_of, addr_of_mut};
 const CON_TEXTSIZE: usize = 16384;
 const NUM_CON_TIMES: usize = 4;
 const MAXCMDLINE: usize = 256; // keys.h
-const MAXPRINTMSG: usize = 4096;
 const MAXGAMEDIRLEN: usize = 1000;
 const MAX_OSPATH: usize = 1024;
 

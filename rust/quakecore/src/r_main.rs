@@ -315,8 +315,8 @@ mod engine {
     struct CvarT {
         name: *const c_char,
         string: *const c_char,
-        archive: c_int,
-        server: c_int,
+        archive: u32,
+        server: u32,
         value: f32,
         next: *mut CvarT,
     }

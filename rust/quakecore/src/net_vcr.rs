@@ -95,7 +95,7 @@ extern "C" {
     static mut net_message: sizebuf_t;
     fn Sys_FileRead(handle: i32, dest: *mut c_void, count: i32) -> i32;
     fn Sys_Error(fmt: *const c_char, ...);
-    fn NET_NewQSocket() -> *mut QSocket;
+    fn NET_NewQSocket() -> *mut crate::ffi::qsocket_s;
 }
 
 unsafe fn vcr_read_next() {
@@ -190,7 +190,7 @@ pub unsafe extern "C" fn VCR_CheckNewConnections() -> *mut QSocket {
         vcr_read_next();
         return null_mut();
     }
-    let sock = NET_NewQSocket();
+    let sock = NET_NewQSocket().cast::<QSocket>();
     (*sock).driverdata = NEXT.session as usize as *mut c_void;
     Sys_FileRead(vcrFile, (*sock).address.as_mut_ptr() as *mut c_void, NET_NAMELEN);
     vcr_read_next();

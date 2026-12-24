@@ -119,7 +119,7 @@ extern "C" {
     fn MSG_WriteByte(b: *mut crate::ffi::sizebuf_t, c: c_int);
     fn MSG_WriteString(b: *mut crate::ffi::sizebuf_t, s: *const c_char);
     fn NET_Connect(host: *const c_char) -> *mut c_void;
-    fn NET_Close(sock: *mut c_void);
+    fn NET_Close(sock: *mut crate::ffi::qsocket_s);
     fn NET_SendUnreliableMessage(sock: *mut c_void, data: *mut crate::ffi::sizebuf_t) -> c_int;
     fn NET_SendMessage(sock: *mut c_void, data: *mut crate::ffi::sizebuf_t) -> c_int;
     fn NET_CanSendMessage(sock: *mut c_void) -> c_uint;
@@ -210,7 +210,7 @@ pub unsafe extern "C" fn CL_Disconnect() {
         MSG_WriteByte(addr_of_mut!(cls.message), CLC_DISCONNECT);
         NET_SendUnreliableMessage(cls.netcon as *mut c_void, addr_of_mut!(cls.message));
         SZ_Clear(addr_of_mut!(cls.message));
-        NET_Close(cls.netcon as *mut c_void);
+        NET_Close(cls.netcon);
 
         cls.state = CA_DISCONNECTED;
         if sv.active != 0 {
@@ -298,8 +298,6 @@ pub unsafe extern "C" fn CL_NextDemo() {
         return; // don't play demos
     }
 
-    SCR_BeginLoadingPlaque();
-
     // C: `if (!demos[demonum][0] || demonum == MAX_DEMOS)` reads demos[demonum]
     // before the bound check; with a full startdemos list demonum reaches
     // MAX_DEMOS (8) and demos[8] is a benign over-read in C but a hard panic in
@@ -313,6 +311,7 @@ pub unsafe extern "C" fn CL_NextDemo() {
         }
     }
 
+    SCR_BeginLoadingPlaque();
     sprintf(
         str_buf.as_mut_ptr(),
         c"playdemo %s\n".as_ptr(),

@@ -1010,6 +1010,7 @@ pub mod engine {
     */
     #[no_mangle]
     pub unsafe extern "C" fn SCR_EndLoadingPlaque() {
+        scr_drawloading = 0;
         scr_disabled_for_loading = 0; // false
         scr_fullupdate = 0;
         Con_ClearNotify();
