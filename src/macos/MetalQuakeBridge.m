@@ -222,8 +222,14 @@ void MQBridge_SyncSettings(void) {
     // Audio
     if ([d objectForKey:@"mq_audioMode"])       s->audio_mode       = (MQAudioMode)[d integerForKey:@"mq_audioMode"];
     if ([d objectForKey:@"mq_spatialAudio"])    s->spatial_audio    = [d boolForKey:@"mq_spatialAudio"] ? 1 : 0;
-    if ([d objectForKey:@"mq_masterVolume"])    s->master_volume    = (float)[d doubleForKey:@"mq_masterVolume"];
-    if ([d objectForKey:@"mq_volumeMusic"])     s->music_volume     = (float)[d doubleForKey:@"mq_volumeMusic"];
+    if ([d objectForKey:@"mq_masterVolume"]) {
+        s->master_volume = (float)[d doubleForKey:@"mq_masterVolume"];
+        s->has_saved_sfx_volume = 1;
+    }
+    if ([d objectForKey:@"mq_volumeMusic"]) {
+        s->music_volume = (float)[d doubleForKey:@"mq_volumeMusic"];
+        s->has_saved_music_volume = 1;
+    }
 
     // Input
     if ([d objectForKey:@"mq_mouseSensitivity"]) s->mouse_sensitivity = (float)[d doubleForKey:@"mq_mouseSensitivity"];
@@ -256,12 +262,21 @@ void MQBridge_SyncSettings(void) {
     extern void Cvar_SetValue(char *var_name, float value);
     Cvar_SetValue((char*)"vid_rtx", s->rt_enabled ? 1.0f : 0.0f);
     Cvar_SetValue((char*)"sensitivity", s->mouse_sensitivity);
-    // Only set volume if user explicitly configured it (don't zero out audio from unset defaults)
-    if ([d objectForKey:@"mq_masterVolume"] && s->master_volume > 0.001f) {
-        Cvar_SetValue((char*)"volume", s->master_volume);
-    }
     if (s->invert_y) Cvar_SetValue((char*)"m_pitch", -0.022f);
     else Cvar_SetValue((char*)"m_pitch", 0.022f);
+}
+
+// quake.rc loads config.cfg after launcher initialization. Restore explicit
+// launcher levels once, before autoexec.cfg and +volume overrides run.
+void MQBridge_RestoreAudio(void) {
+    static BOOL restored = NO;
+    if (restored) return;
+    restored = YES;
+    MetalQuakeSettings *s = MQ_GetSettings();
+    if (s->has_saved_sfx_volume && s->master_volume >= 0 && s->master_volume <= 1 && Cvar_FindVar("volume"))
+        Cvar_SetValue("volume", s->master_volume);
+    if (s->has_saved_music_volume && s->music_volume >= 0 && s->music_volume <= 1 && Cvar_FindVar("bgmvolume"))
+        Cvar_SetValue("bgmvolume", s->music_volume);
 }
 
 // ---- Save Slots ----

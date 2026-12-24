@@ -470,6 +470,8 @@ struct MetalQuakeLauncherView: View {
             .onChange(of: settings.fov)                 { MQBridge_SyncSettings() }
             .onChange(of: settings.gamma)               { MQBridge_SyncSettings() }
             .onChange(of: settings.hudScale)            { MQBridge_SyncSettings() }
+            .onChange(of: settings.audioMode)           { MQBridge_SyncSettings() }
+            .onChange(of: settings.spatialAudio)        { MQBridge_SyncSettings() }
             .onChange(of: settings.masterVolume)        { MQBridge_SyncSettings() }
             .onChange(of: settings.volumeMusic)         { MQBridge_SyncSettings() }
             .onChange(of: settings.mouseSensitivity)    { MQBridge_SyncSettings() }

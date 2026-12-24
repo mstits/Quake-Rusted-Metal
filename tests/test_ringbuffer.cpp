@@ -164,7 +164,40 @@ static void test_concurrent_spsc() {
     CHECK(buf.GetFramesConsumed() == TOTAL, "framesConsumed matches total throughput");
 }
 
+static void test_capacity() {
+    CircleBuffer buf;
+    buf.Init(4);
+    int16_t data[] = {1,1,2,2,3,3,4,4};
+    buf.Write(data, 4);
+    buf.Write(data, 1);
+    float l[4], r[4];
+    CHECK(buf.Read(l, r, 4) == 3, "full ring stays readable");
+    CHECK(l[0] == 1/32768.f && r[2] == 3/32768.f, "keep oldest frames");
+}
+
+static void test_dma_clock() {
+    CircleBuffer buf;
+    buf.Init(16);
+    const int16_t dma[] = {1,-1,2,-2,3,-3,4,-4};
+    float l[16] = {}, r[16] = {};
+    buf.WritePainted(dma, 4, 4);
+    buf.WritePainted(dma, 4, 4);
+    CHECK(buf.Read(l, r, 16) == 4, "full lap submitted exactly once");
+    buf.WritePainted(dma, 4, 7);
+    CHECK(buf.Read(l, r, 16) == 3, "partial lap");
+    buf.WritePainted(dma, 4, 10);
+    CHECK(buf.Read(l, r, 16) == 3, "wrapped submission count");
+    CHECK(l[0]*32768 == 4 && r[1]*32768 == -1 && l[2]*32768 == 2, "DMA wrap order");
+    buf.WritePainted(dma, 4, 2);
+    CHECK(buf.Read(l, r, 16) == 2, "mixer clock reset resumes immediately");
+    buf.WritePainted(dma, 4, 13);
+    CHECK(buf.Read(l, r, 16) == 4 && l[0]*32768 == 2 && l[3]*32768 == 1,
+          "only latest complete lap survives an overrun");
+}
+
 int main() {
+    test_dma_clock();
+    test_capacity();
     printf("=== CircleBuffer tests ===\n");
     test_wraparound();
     test_underrun();

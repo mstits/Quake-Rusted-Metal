@@ -227,6 +227,7 @@ void Sys_Printf(char *fmt, ...) {
 
 void Sys_Quit(void) {
   appDelegate.shouldKeepRunning = NO;
+  Host_Shutdown();
   exit(0);
 }
 
@@ -351,12 +352,23 @@ int main(int argc, char **argv) {
     parms.argc = argc;
     parms.argv = argv;
     parms.basedir = ".";
+    BOOL explicitBase = NO;
     
     for (int i = 1; i < argc - 1; i++) {
       if (strcmp(argv[i], "-basedir") == 0) {
+        explicitBase = YES;
         parms.basedir = argv[i + 1];
         break;
       }
+    }
+
+    // Finder launches build/Quake.app outside the project working directory.
+    // Preserve command-line paths and an existing working game directory.
+    NSFileManager *files = [NSFileManager defaultManager];
+    if (!explicitBase && ![files fileExistsAtPath:@"id1/pak0.pak"]) {
+      NSURL *root = NSBundle.mainBundle.bundleURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent;
+      if ([files fileExistsAtPath:[root.path stringByAppendingPathComponent:@"id1/pak0.pak"]])
+        [files changeCurrentDirectoryPath:root.path];
     }
 
     parms.memsize = 256 * 1024 * 1024;  // 256MB — Apple Silicon unified memory

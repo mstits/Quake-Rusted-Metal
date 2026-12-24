@@ -64,6 +64,8 @@ void MQ_InitSettings(void) {
     s->display_height   = 720;
 
     /* Audio defaults */
+    s->has_saved_sfx_volume = 0;
+    s->has_saved_music_volume = 0;
     s->audio_mode       = MQ_AUDIO_COREAUDIO;
     s->spatial_audio    = 0;
     s->master_volume    = 0.7f;
@@ -271,8 +273,8 @@ void MQ_LoadSettings(const char* path) {
         /* Audio */
         else if (strcmp(key, "audio_mode") == 0)           s->audio_mode = (MQAudioMode)(int)val;
         else if (strcmp(key, "spatial_audio") == 0)        s->spatial_audio = (int)val;
-        else if (strcmp(key, "master_volume") == 0)        s->master_volume = val;
-        else if (strcmp(key, "music_volume") == 0)         s->music_volume = val;
+        else if (strcmp(key, "master_volume") == 0)        { s->master_volume = val; s->has_saved_sfx_volume = 1; }
+        else if (strcmp(key, "music_volume") == 0)         { s->music_volume = val; s->has_saved_music_volume = 1; }
 
         /* Input */
         else if (strcmp(key, "mouse_sensitivity") == 0)    s->mouse_sensitivity = val;

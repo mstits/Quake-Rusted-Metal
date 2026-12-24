@@ -60,6 +60,7 @@ extern "C" {
     fn COM_Parse(data: *mut c_char) -> *mut c_char;
     fn Cvar_VariableString(name: *const c_char) -> *mut c_char;
     fn Cvar_Command() -> c_int;
+    fn MQBridge_RestoreAudio();
     fn Con_Printf(fmt: *const c_char, ...);
     fn Sys_Error(error: *const c_char, ...);
     fn Q_strlen(s: *const c_char) -> c_int;
@@ -170,6 +171,7 @@ unsafe extern "C" fn Cmd_StuffCmds_f() {
         return;
     }
 
+    MQBridge_RestoreAudio(); // Mods may skip autoexec.cfg.
     let mut s = 0;
     for i in 1..com_argc {
         let a = *com_argv.offset(i as isize);
@@ -229,6 +231,9 @@ unsafe extern "C" fn Cmd_Exec_f() {
     if Cmd_Argc() != 2 {
         Con_Printf(c"exec <filename> : execute a script file\n".as_ptr());
         return;
+    }
+    if Q_strcasecmp(Cmd_Argv(1), c"autoexec.cfg".as_ptr()) == 0 {
+        MQBridge_RestoreAudio();
     }
     let mark = Hunk_LowMark();
     let f = COM_LoadHunkFile(Cmd_Argv(1)) as *mut c_char;

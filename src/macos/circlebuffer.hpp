@@ -33,6 +33,8 @@ public:
         // modulo math and a failed malloc left buffer NULL while sizeFrames
         // stayed nonzero (memset(NULL) crash). A dead ring degrades to
         // silence instead of crashing the audio callback.
+        lastPainted = 0;
+        free(buffer);
         if (totalFrames == 0) totalFrames = 1;
         sizeFrames = totalFrames;
         // Stereo 16-bit
@@ -92,7 +94,8 @@ public:
         uint32_t used = (currentTail >= currentHead)
             ? currentTail - currentHead
             : sizeFrames - currentHead + currentTail;
-        uint32_t freeSpace = sizeFrames - used;
+        // Reserve one slot so head == tail means empty only.
+        uint32_t freeSpace = sizeFrames - 1 - used;
         if (frames > freeSpace) frames = freeSpace;
         for (uint32_t i = 0; i < frames; i++) {
             buffer[currentTail * 2]     = src[i * 2];
@@ -102,12 +105,27 @@ public:
         tail.store(currentTail, std::memory_order_release);
     }
 
+    // Producer only. Equal DMA offsets can mean a complete lap. Use the
+    // mixer's frame count, which resets periodically in GetSoundtime.
+    void WritePainted(const int16_t *samples, int capacity, int painted) {
+        if (capacity <= 0 || painted < 0 || !samples) return;
+        if (painted < lastPainted) lastPainted = 0;
+        const int frames = std::min(painted - lastPainted, capacity);
+        if (frames == 0) return;
+        const int start = (painted - frames) % capacity;
+        const int first = std::min(frames, capacity - start);
+        Write(samples + start * 2, first);
+        if (first < frames) Write(samples, frames - first);
+        lastPainted = painted;
+    }
+
     uint32_t GetHead() const { return head.load(std::memory_order_relaxed); }
     uint32_t GetTail() const { return tail.load(std::memory_order_relaxed); }
     uint64_t GetFramesConsumed() const { return framesConsumed.load(std::memory_order_acquire); }
     uint32_t GetSizeFrames() const { return sizeFrames; }
 
 private:
+    int lastPainted = 0;
     int16_t* buffer;
     uint32_t sizeFrames;
     std::atomic<uint32_t> head;

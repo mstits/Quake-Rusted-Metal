@@ -2,7 +2,7 @@
  * @file MQ_PHASE_Audio.m
  * @brief PHASE Spatial Audio Engine for Metal Quake
  *
- * Replaces Core Audio with Apple's PHASE framework for physically-modeled
+ * Supplements Core Audio with Apple's PHASE framework for physically-modeled
  * spatial audio. Uses BSP data for occlusion geometry and Quake entity
  * positions for sound source placement.
  *
@@ -14,6 +14,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#include <stdatomic.h>
 #import <PHASE/PHASE.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ModelIO/ModelIO.h>
@@ -37,7 +38,11 @@ typedef int qboolean;
 static PHASEEngine *phaseEngine = nil;
 static PHASEListener *phaseListener = nil;
 static NSMutableDictionary<NSNumber*, PHASESource*> *phaseSources = nil;
-static NSMutableDictionary<NSString*, PHASESoundEvent*> *phaseSoundEvents = nil;
+static NSMutableDictionary<NSNumber*, PHASESoundEvent*> *phaseSoundEvents = nil;
+static BOOL phaseFaulted = NO;
+static BOOL traceAudio;
+static unsigned phaseStarted;
+static _Atomic(unsigned) phaseFinished, phaseFailed;
 // Track what we've registered ourselves. PHASEAssetRegistry's existence-check
 // selector (assetDescriptionForIdentifier:) doesn't exist on every macOS SDK and
 // threw "unrecognized selector", which the @try/@catch turned into a fatal that
@@ -54,8 +59,6 @@ static PHASEMaterial *stoneMaterial = nil;
 static PHASEMaterial *metalMaterial = nil;
 static PHASEMaterial *waterMaterial = nil;
 
-// Channel count for the sound sources
-#define MAX_PHASE_SOURCES 128
 
 // ---------------------------------------------------------------------------
 // Initialization
@@ -63,23 +66,11 @@ static PHASEMaterial *waterMaterial = nil;
 
 void MQ_PHASE_Init(void) {
     if (phaseEngine) return;
+    traceAudio = getenv("MQ_AUDIO_TRACE") != NULL;
     
     @autoreleasepool {
         // Create PHASE engine with high-fidelity rendering
         phaseEngine = [[PHASEEngine alloc] initWithUpdateMode:PHASEUpdateModeAutomatic];
-        
-        // Configure spatial pipeline
-        PHASESpatialPipeline *pipeline = [[PHASESpatialPipeline alloc]
-            initWithFlags:PHASESpatialPipelineFlagDirectPathTransmission |
-                          PHASESpatialPipelineFlagEarlyReflections |
-                          PHASESpatialPipelineFlagLateReverb];
-        
-        // Configure distance model for Quake scale (1 unit ≈ 1 inch, 64 units ≈ player height)
-        PHASEGeometricSpreadingDistanceModelParameters *distModel =
-            [[PHASEGeometricSpreadingDistanceModelParameters alloc] init];
-        distModel.fadeOutParameters =
-            [[PHASEDistanceModelFadeOutParameters alloc]
-                initWithCullDistance:4096.0]; // ~64 meters in Quake units
         
         // Create acoustic materials for Quake surfaces
         NSError *error = nil;
@@ -106,7 +97,7 @@ void MQ_PHASE_Init(void) {
         error = nil;
         [phaseEngine.rootObject addChild:phaseListener error:&error];
         
-        // Source pool (alloc/init to retain — this file is compiled without ARC)
+        // The engine supplies a bounded set of dynamic channel indices.
         phaseSources = [[NSMutableDictionary alloc] init];
         phaseSoundEvents = [[NSMutableDictionary alloc] init];
         registeredBuffers = [[NSMutableSet alloc] init];
@@ -128,16 +119,14 @@ int MQ_PHASE_IsEnabled(void) {
     // Check if PHASE audio mode is selected in settings
     extern MetalQuakeSettings* MQ_GetSettings(void);
     MetalQuakeSettings *s = MQ_GetSettings();
-    return (s && s->audio_mode == MQ_AUDIO_PHASE && phaseEngine != nil) ? 1 : 0;
+    return s && s->audio_mode == MQ_AUDIO_PHASE && s->spatial_audio
+        && phaseEngine && !phaseFaulted && !atomic_load(&phaseFailed);
 }
 
 // ---------------------------------------------------------------------------
 // Listener Update (called every frame)
 // ---------------------------------------------------------------------------
 
-// Kill switch: if PHASE ever throws, disable for the rest of the session.
-// ObjC exception handling is too expensive to eat every frame.
-static BOOL phaseFaulted = NO;
 
 // Environment cache so we only rebuild the distance model when the
 // listener's contents change (crossing a water surface etc.) rather than
@@ -150,6 +139,7 @@ void MQ_PHASE_UpdateListener(float origin[3], float forward[3], float right[3], 
     
     @autoreleasepool {
         @try {
+            phaseListener.gain = fminf(1, fmaxf(0, volume.value));
             // Build 4x4 transform from Quake view vectors
             // Quake coords: X=forward, Y=left, Z=up → PHASE: -Z=forward, X=right, Y=up
             simd_float4x4 transform = matrix_identity_float4x4;
@@ -182,193 +172,95 @@ void MQ_PHASE_UpdateListener(float origin[3], float forward[3], float right[3], 
 // Sound Source Management
 // ---------------------------------------------------------------------------
 
-void MQ_PHASE_UpdateSource(int entityNum, float origin[3], float volume) {
-    if (!phaseEngine || !phaseSources || phaseFaulted) return;
-    
-    @autoreleasepool {
-        @try {
-            NSNumber *key = @(entityNum);
-            PHASESource *source = phaseSources[key];
-            
-            if (!source) {
-                // Limit total tracked sources to prevent resource exhaustion
-                if ([phaseSources count] >= MAX_PHASE_SOURCES) return;
-                
-                // Use a cached device — never create a new MTLDevice per call
-                static id<MTLDevice> cachedDevice = nil;
-                if (!cachedDevice) cachedDevice = MTLCreateSystemDefaultDevice();
-                if (!cachedDevice) return;
-                
-                PHASEShape *shape = [[PHASEShape alloc]
-                    initWithEngine:phaseEngine
-                    mesh:[MDLMesh newIcosahedronWithRadius:0.1
-                        inwardNormals:NO allocator:[[MTKMeshBufferAllocator alloc]
-                            initWithDevice:cachedDevice]]];
-                if (!shape) return;
-                
-                PHASESource *src = [[PHASESource alloc] initWithEngine:phaseEngine
-                                                                shapes:@[shape]];
-                if (!src) return;
-                
-                NSError *error = nil;
-                [phaseEngine.rootObject addChild:src error:&error];
-                if (error) {
-                    Con_Printf("PHASE: source add failed — %s\n",
-                               [[error localizedDescription] UTF8String]);
-                    return;
-                }
-                phaseSources[key] = src;
-                source = src;
-            }
-            
-            // Update position (Quake coords → PHASE: swap Y/Z, negate Y, scale down)
-            float scale = 1.0f / 64.0f;
-            simd_float4x4 transform = matrix_identity_float4x4;
-            transform.columns[3] = simd_make_float4(
-                origin[0] * scale,
-                origin[2] * scale,
-                -origin[1] * scale,
-                1.0f
-            );
-            source.transform = transform;
-        } @catch (NSException *e) {
-            // PHASE is broken — kill it permanently to protect the game loop
-            phaseFaulted = YES;
-            Con_Printf("PHASE: FATAL — %s (spatial audio disabled)\n",
-                       [[e reason] UTF8String]);
-        }
+// One source per dynamic mixer slot. Reusing a slot interrupts its old
+// event, just as replacing a channel in the software mixer does.
+void MQ_PHASE_StopChannel(int slot) {
+    PHASESoundEvent *event = phaseSoundEvents[@(slot)];
+    if (event) {
+        [event stopAndInvalidate];
+        [phaseSoundEvents removeObjectForKey:@(slot)];
     }
 }
 
-void MQ_PHASE_PlaySound(int entityNum, const char* soundName, void* pcmData, int numSamples, int channels, int sampleRate, int width, float volume) {
-    if (!phaseEngine || !phaseSources || phaseFaulted || !soundName || !pcmData) return;
-    
+void MQ_PHASE_StopAll(void) {
+    for (PHASESoundEvent *event in phaseSoundEvents.allValues)
+        [event stopAndInvalidate];
+    [phaseSoundEvents removeAllObjects];
+}
+
+int MQ_PHASE_PlaySound(int slot, const float *origin, const char *name,
+                       const void *pcm, int frames, int rate, int width, float gain) {
+    if (!MQ_PHASE_IsEnabled() || !pcm || !name || frames <= 0 || rate <= 0 ||
+        (width != 1 && width != 2) || volume.value <= 0 || gain <= 0) return 0;
     @autoreleasepool {
         @try {
-            NSNumber *key = @(entityNum);
+            NSError *error = nil;
+            NSNumber *key = @(slot);
             PHASESource *source = phaseSources[key];
-            if (!source) return; // Source should have been created by UpdateSource
-            
-            NSString *assetName = [NSString stringWithUTF8String:soundName];
-            
-            // Register audio buffer if not already registered. The exact
-            // selectors on PHASEAssetRegistry have drifted across macOS
-            // SDKs; we cast through `id` to let the runtime dispatch and
-            // rely on the enclosing @try/@catch to no-op when a signature
-            // doesn't match. If registerAudioBuffer is missing entirely,
-            // sound playback silently falls back to Core Audio's mixer.
-            id assetRegistry = (id)phaseEngine.assetRegistry;
-            if (![registeredBuffers containsObject:assetName]) {
-                AVAudioFormat *floatFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:sampleRate channels:channels interleaved:NO];
-                AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:floatFormat frameCapacity:numSamples];
-                buffer.frameLength = numSamples;
-
-                // Write interleaved PCM into planar non-interleaved float
-                // channels. Previously only channel 0 received data; the
-                // right channel of every stereo sound was silent.
-                float *const *dst = buffer.floatChannelData;
-                int ch = (int)floatFormat.channelCount;
-                if (width == 1) { // 8-bit unsigned PCM
-                    uint8_t *src = (uint8_t*)pcmData;
-                    for (int i = 0; i < numSamples; i++) {
-                        for (int c = 0; c < ch; c++) {
-                            int srcIdx = i * channels + (c < channels ? c : 0);
-                            dst[c][i] = ((float)src[srcIdx] - 128.0f) / 128.0f;
-                        }
-                    }
-                } else if (width == 2) { // 16-bit signed PCM
-                    int16_t *src = (int16_t*)pcmData;
-                    for (int i = 0; i < numSamples; i++) {
-                        for (int c = 0; c < ch; c++) {
-                            int srcIdx = i * channels + (c < channels ? c : 0);
-                            dst[c][i] = (float)src[srcIdx] / 32768.0f;
-                        }
-                    }
-                }
-                
-                NSError *error = nil;
-                // Dynamic dispatch through id — signature varies by SDK.
-                SEL regSel = NSSelectorFromString(@"registerAudioBuffer:identifier:modifier:error:");
-                if ([assetRegistry respondsToSelector:regSel]) {
-                    NSMethodSignature *sig = [assetRegistry methodSignatureForSelector:regSel];
-                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                    [inv setTarget:assetRegistry];
-                    [inv setSelector:regSel];
-                    [inv setArgument:&buffer atIndex:2];
-                    [inv setArgument:&assetName atIndex:3];
-                    id nilMod = nil;
-                    [inv setArgument:&nilMod atIndex:4];
-                    NSError *__autoreleasing outErr = nil;
-                    NSError *__autoreleasing *outErrPtr = &outErr;
-                    [inv setArgument:&outErrPtr atIndex:5];
-                    [inv invoke];
-                    error = outErr;
-                }
-                if (error) {
-                    Con_Printf("PHASE: Failed to register buffer %s - %s\n", soundName, [[error localizedDescription] UTF8String]);
-                    return;
-                }
-                [registeredBuffers addObject:assetName];
+            if (!source) {
+                source = [[PHASESource alloc] initWithEngine:phaseEngine];
+                if (!source || ![phaseEngine.rootObject addChild:source error:&error]) return 0;
+                phaseSources[key] = source;
             }
-            
-            // Register the sound-event asset ONCE per sound identifier, not
-            // per (entity, sound) pair. PHASESoundEvent runtime instances
-            // are still per-playback (different source binding each call)
-            // but the static graph definition — sampler + mixer + root
-            // node — is shared across every entity playing the sound.
-            // Previously, 10 rockets in flight = 10 registered graph
-            // definitions for the same WAV. Now it's 1.
-            NSString *assetKey = assetName; // one asset per sound
-            NSString *runtimeKey = [NSString stringWithFormat:@"%d_%s", entityNum, soundName];
-            PHASESoundEvent *event = phaseSoundEvents[runtimeKey];
+            simd_float4x4 transform = matrix_identity_float4x4;
+            transform.columns[3] = simd_make_float4(origin[0]/64, origin[2]/64, -origin[1]/64, 1);
+            source.transform = transform;
+            source.gain = fminf(1, gain);
+            phaseListener.gain = fminf(1, volume.value);
 
-            if (!event) {
-                NSString *mixerId = [NSString stringWithFormat:@"mixer_%@", assetName];
-                NSError *error = nil;
-
-                // Register the shared asset if we haven't already.
-                if (![registeredAssets containsObject:assetKey]) {
-                    PHASESpatialPipeline *pipeline = [[PHASESpatialPipeline alloc] initWithFlags:PHASESpatialPipelineFlagDirectPathTransmission | PHASESpatialPipelineFlagEarlyReflections | PHASESpatialPipelineFlagLateReverb];
-                    PHASESpatialMixerDefinition *spatialMixer = [[PHASESpatialMixerDefinition alloc] initWithSpatialPipeline:pipeline identifier:mixerId];
-                    PHASESamplerNodeDefinition *sampler = [[PHASESamplerNodeDefinition alloc] initWithSoundAssetIdentifier:assetName mixerDefinition:spatialMixer];
-                    sampler.playbackMode = PHASEPlaybackModeOneShot;
-                    PHASESoundEventNodeDefinition *rootNode = sampler;
-                    [phaseEngine.assetRegistry registerSoundEventAssetWithRootNode:rootNode identifier:assetKey error:&error];
-                    if (error) {
-                        Con_Printf("PHASE: Failed to register event %s - %s\n", soundName, [[error localizedDescription] UTF8String]);
-                        return;
-                    }
-                    [registeredAssets addObject:assetKey];
+            NSString *sound = [NSString stringWithUTF8String:name];
+            if (!sound) return 0;
+            NSString *asset = [@"event/" stringByAppendingString:sound];
+            NSString *mixer = [@"mixer/" stringByAppendingString:sound];
+            if (![registeredBuffers containsObject:sound]) {
+                // The Quake cache holds signed mono PCM, including 8-bit samples.
+                AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
+                NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)frames * sizeof(float)];
+                float *samples = data.mutableBytes;
+                if (!samples || !format) return 0;
+                for (int i = 0; i < frames; ++i)
+                    samples[i] = width == 1 ? ((const int8_t *)pcm)[i] / 128.f
+                                            : ((const int16_t *)pcm)[i] / 32768.f;
+                if (![phaseEngine.assetRegistry registerSoundAssetWithData:data identifier:sound
+                        format:format normalizationMode:PHASENormalizationModeNone error:&error]) {
+                    Con_Printf("PHASE: PCM registration failed for %s: %s\n", name, error.localizedDescription.UTF8String);
+                    return 0;
                 }
-
-                // Per-playback mixer parameters bind this source+listener.
-                PHASEMixerParameters *mixerParams = [[PHASEMixerParameters alloc] init];
-                [mixerParams addSpatialMixerParametersWithIdentifier:mixerId source:source listener:phaseListener];
-
-                PHASESoundEvent *newEvent = [[PHASESoundEvent alloc] initWithEngine:phaseEngine assetIdentifier:assetKey mixerParameters:mixerParams error:&error];
-                if (!error && newEvent) {
-                    phaseSoundEvents[runtimeKey] = newEvent;
-                    event = newEvent;
-                }
+                [registeredBuffers addObject:sound];
             }
-            
-            if (event) {
-                // startWithCompletionHandler: on macOS 14+, startWithCompletionBlock:
-                // on earlier SDKs. Both signatures take a block. Try each.
-                SEL startH = NSSelectorFromString(@"startWithCompletionHandler:");
-                SEL startB = NSSelectorFromString(@"startWithCompletionBlock:");
-                void (^cb)(id) = ^(id reason) { (void)reason; };
-                if ([event respondsToSelector:startH]) {
-                    [(id)event performSelector:startH withObject:cb];
-                } else if ([event respondsToSelector:startB]) {
-                    [(id)event performSelector:startB withObject:cb];
+            if (![registeredAssets containsObject:asset]) {
+                PHASESpatialPipeline *pipeline = [[PHASESpatialPipeline alloc]
+                    initWithFlags:PHASESpatialPipelineFlagDirectPathTransmission |
+                                  PHASESpatialPipelineFlagEarlyReflections |
+                                  PHASESpatialPipelineFlagLateReverb];
+                PHASESpatialMixerDefinition *mix = [[PHASESpatialMixerDefinition alloc]
+                    initWithSpatialPipeline:pipeline identifier:mixer];
+                PHASESamplerNodeDefinition *sampler = [[PHASESamplerNodeDefinition alloc]
+                    initWithSoundAssetIdentifier:sound mixerDefinition:mix];
+                sampler.playbackMode = PHASEPlaybackModeOneShot;
+                if (![phaseEngine.assetRegistry registerSoundEventAssetWithRootNode:sampler
+                        identifier:asset error:&error]) {
+                    Con_Printf("PHASE: event registration failed for %s: %s\n", name, error.localizedDescription.UTF8String);
+                    return 0;
                 }
+                [registeredAssets addObject:asset];
             }
-            
+            PHASEMixerParameters *params = [[PHASEMixerParameters alloc] init];
+            [params addSpatialMixerParametersWithIdentifier:mixer source:source listener:phaseListener];
+            PHASESoundEvent *event = [[PHASESoundEvent alloc] initWithEngine:phaseEngine
+                assetIdentifier:asset mixerParameters:params error:&error];
+            if (!event) return 0;
+            [event startWithCompletion:^(PHASESoundEventStartHandlerReason reason) {
+                if (reason == PHASESoundEventStartHandlerReasonFailure) atomic_fetch_add(&phaseFailed, 1);
+                if (reason == PHASESoundEventStartHandlerReasonFinishedPlaying) atomic_fetch_add(&phaseFinished, 1);
+            }];
+            phaseSoundEvents[key] = event;
+            ++phaseStarted;
+            return 1;
         } @catch (NSException *e) {
             phaseFaulted = YES;
-            Con_Printf("PHASE: FATAL PlaySound — %s (spatial audio disabled)\n",
-                       [[e reason] UTF8String]);
+            Con_Printf("PHASE: using Core Audio after %s\n", e.reason.UTF8String);
+            return 0;
         }
     }
 }
@@ -567,7 +459,11 @@ void MQ_PHASE_EnablePersonalizedSpatial(int enable) {
 
 void MQ_PHASE_Shutdown(void) {
     if (phaseEngine) {
+        MQ_PHASE_StopAll();
         [phaseEngine stop];
+        if (traceAudio)
+            fprintf(stderr, "PHASE: %u started, %u finished, %u failed\n",
+                    phaseStarted, atomic_load(&phaseFinished), atomic_load(&phaseFailed));
         phaseEngine = nil;
         phaseListener = nil;
         phaseSources = nil;

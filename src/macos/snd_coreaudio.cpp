@@ -18,6 +18,8 @@ extern "C" {
 #include "circlebuffer.hpp"
 
 static AudioUnit outputUnit;
+static bool traceAudio;
+static std::atomic<uint64_t> audibleFrames{0};
 
 // ---------------------------------------------------------------------------
 // Thread-safe Circular Buffer Bridge
@@ -36,7 +38,7 @@ static OSStatus CoreAudio_Callback(void *inRefCon,
                                    uint32_t inBusNumber,
                                    uint32_t inNumberFrames,
                                    AudioBufferList *ioData) {
-    if (!snd_initialized) return noErr;
+
     // D-CA-1: the callback assumed a stereo non-interleaved float32 ABL
     // without checking — a misconfigured unit hands us a different shape
     // and the old code dereferenced whatever it got
@@ -48,6 +50,12 @@ static OSStatus CoreAudio_Callback(void *inRefCon,
 
     uint32_t read = g_audioBuffer.Read(left, right, inNumberFrames);
     
+    if (traceAudio) {
+        uint32_t active = 0;
+        for (uint32_t i = 0; i < read; ++i)
+            active += left[i] != 0 || right[i] != 0;
+        audibleFrames.fetch_add(active, std::memory_order_relaxed);
+    }
     if (read < inNumberFrames) {
         for (uint32_t i = read; i < inNumberFrames; i++) {
             left[i] = 0.0f;
@@ -64,6 +72,8 @@ static OSStatus CoreAudio_Callback(void *inRefCon,
 extern "C" qboolean SNDDMA_Init(void) {
     Con_Printf("SNDDMA_Init: Initializing Core Audio (Fixed Frame Logic)...\n");
 
+    traceAudio = getenv("MQ_AUDIO_TRACE") != nullptr;
+    audibleFrames.store(0);
     shm = &sn;
 
     // Prefer the default output device's native sample rate so the
@@ -99,10 +109,17 @@ extern "C" qboolean SNDDMA_Init(void) {
     sn.samples    = 16384; 
     sn.submission_chunk = 1;
     sn.buffer     = (unsigned char *)malloc(sn.samples * (sn.samplebits / 8));
+    if (!sn.buffer) { shm = nullptr; return 0; }
     memset(sn.buffer, 0, sn.samples * (sn.samplebits / 8));
     
     // Internal buffer size (frames)
     g_audioBuffer.Init(16384);
+    if (!g_audioBuffer.GetSizeFrames()) {
+        free(sn.buffer);
+        sn.buffer = nullptr;
+        shm = nullptr;
+        return 0;
+    }
 
     AudioComponentDescription desc;
     desc.componentType         = kAudioUnitType_Output;
@@ -112,7 +129,7 @@ extern "C" qboolean SNDDMA_Init(void) {
     desc.componentFlagsMask    = 0;
 
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    if (AudioComponentInstanceNew(comp, &outputUnit) != noErr) {
+    if (!comp || AudioComponentInstanceNew(comp, &outputUnit) != noErr) {
         Con_Printf("SNDDMA_Init: Failed to create AudioUnit.\n");
         // D-CA-1: failure paths used to return with sn.buffer allocated and
         // a half-built unit alive — every retry leaked both
@@ -132,17 +149,18 @@ extern "C" qboolean SNDDMA_Init(void) {
     format.mBytesPerPacket   = 4;
     format.mBytesPerFrame    = 4;
 
-    AudioUnitSetProperty(outputUnit, kAudioUnitProperty_StreamFormat,
+    OSStatus status = AudioUnitSetProperty(outputUnit, kAudioUnitProperty_StreamFormat,
                          kAudioUnitScope_Input, 0, &format, sizeof(format));
 
     AURenderCallbackStruct callback;
     callback.inputProc       = CoreAudio_Callback;
     callback.inputProcRefCon = NULL;
-    AudioUnitSetProperty(outputUnit, kAudioUnitProperty_SetRenderCallback,
+    if (status == noErr) status = AudioUnitSetProperty(outputUnit, kAudioUnitProperty_SetRenderCallback,
                          kAudioUnitScope_Input, 0, &callback, sizeof(callback));
 
-    if (AudioUnitInitialize(outputUnit) != noErr) {
-        Con_Printf("SNDDMA_Init: Failed to initialize AudioUnit.\n");
+    if (status == noErr) status = AudioUnitInitialize(outputUnit);
+    if (status != noErr) {
+        Con_Printf("SNDDMA_Init: AudioUnit setup failed (%d).\n", (int)status);
         AudioComponentInstanceDispose(outputUnit);
         outputUnit = NULL;
         free(sn.buffer); sn.buffer = NULL;
@@ -197,6 +215,10 @@ extern "C" int SNDDMA_GetDMAPos(void) {
 extern "C" void SNDDMA_Shutdown(void) {
     if (outputUnit) {
         AudioOutputUnitStop(outputUnit);
+        if (traceAudio)
+            fprintf(stderr, "CoreAudio: %llu frames consumed, %llu nonzero stereo frames\n",
+                    (unsigned long long)g_audioBuffer.GetFramesConsumed(),
+                    (unsigned long long)audibleFrames.load());
         AudioUnitUninitialize(outputUnit);
         AudioComponentInstanceDispose(outputUnit);
         outputUnit = NULL;
@@ -208,27 +230,8 @@ extern "C" void SNDDMA_Shutdown(void) {
 }
 
 extern "C" void SNDDMA_Submit(void) {
-    static int last_paintedtime = 0;
-    extern int paintedtime; // sample pairs
-    
-    int new_frames = paintedtime - last_paintedtime;
-    if (new_frames <= 0) return;
-    
-    // sn.samples is mono samples, so sn.samples/2 is frames
-    int dma_frames = sn.samples / 2;
-    if (new_frames > dma_frames) new_frames = dma_frames;
-
-    int16_t *dma_buffer = (int16_t *)sn.buffer;
-    
-    int start_frame = last_paintedtime % dma_frames;
-    int end_frame = paintedtime % dma_frames;
-    
-    if (end_frame >= start_frame) {
-        g_audioBuffer.Write(dma_buffer + start_frame * 2, end_frame - start_frame);
-    } else {
-        g_audioBuffer.Write(dma_buffer + start_frame * 2, dma_frames - start_frame);
-        g_audioBuffer.Write(dma_buffer, end_frame);
-    }
-    
-    last_paintedtime = paintedtime;
+    extern int paintedtime;
+    if (!sn.buffer) return;
+    g_audioBuffer.WritePainted(reinterpret_cast<const int16_t *>(sn.buffer),
+                               sn.samples / 2, paintedtime);
 }

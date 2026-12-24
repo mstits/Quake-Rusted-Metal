@@ -557,6 +557,11 @@ pub mod engine {
         Host_InitCommands();
 
         Cvar_RegisterVariable(addr_of_mut!(host_framerate));
+        // Let the display pace clients. Keep the dedicated server at 72 Hz.
+        // Archived config and command-line overrides are applied after init.
+        if COM_CheckParm(c"-dedicated".as_ptr()) == 0 {
+            host_maxfps.string = c"0".as_ptr() as *mut c_char;
+        }
         Cvar_RegisterVariable(addr_of_mut!(host_maxfps));
         Cvar_RegisterVariable(addr_of_mut!(host_speeds));
 
@@ -1206,7 +1211,10 @@ pub mod engine {
         // keep Con_Printf from trying to update the screen
         scr_disabled_for_loading = 1; // true
 
-        Host_WriteConfiguration();
+        // Benchmarks override fullscreen, quality and other archived cvars.
+        if cls.state != CA_DEDICATED && COM_CheckParm(c"-timedemoexit".as_ptr()) == 0 {
+            Host_WriteConfiguration();
+        }
 
         CDAudio_Shutdown();
         NET_Shutdown();

@@ -107,6 +107,8 @@ typedef struct {
     int             stretch;            /**< Stretch 4:3 internal to fill (1) vs aspect-correct (0) */
 
     /* ---- Internal ---- */
+    int             has_saved_sfx_volume;
+    int             has_saved_music_volume;
     int             _dirty;             /**< Settings changed flag (atomic) */
 } MetalQuakeSettings;
 

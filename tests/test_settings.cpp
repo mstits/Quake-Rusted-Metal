@@ -128,6 +128,20 @@ int main(void) {
     EXPECT_INT("edr_enabled",         s->edr_enabled,         1);
     EXPECT_INT("underwater_fx",       s->underwater_fx,       0);
 
+    EXPECT_INT("SFX preference loaded", s->has_saved_sfx_volume, 1);
+    EXPECT_INT("music preference loaded", s->has_saved_music_volume, 1);
+    MQ_InitSettings();
+    EXPECT_INT("reset SFX preference", s->has_saved_sfx_volume, 0);
+    EXPECT_INT("reset music preference", s->has_saved_music_volume, 0);
+    FILE *partial = fopen(path, "w");
+    if (!partial) return 1;
+    fputs("master_volume 0\n", partial);
+    fclose(partial);
+    MQ_LoadSettings(path);
+    EXPECT_INT("explicit SFX mute", s->has_saved_sfx_volume, 1);
+    EXPECT_FLT("muted volume", s->master_volume, 0);
+    EXPECT_INT("absent music preference", s->has_saved_music_volume, 0);
+
     unlink(path);
     if (failures == 0) {
         printf("PASS: settings round-trip (%d fields)\n", 34);

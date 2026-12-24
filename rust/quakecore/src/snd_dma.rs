@@ -307,8 +307,10 @@ mod engine {
         fn rand() -> i32;
         fn MQ_Subtitles_Enabled() -> i32;
         fn MQ_PHASE_IsEnabled() -> i32;
-        fn MQ_PHASE_UpdateSource(entnum: i32, origin: *const f32, vol: f32);
-        fn MQ_PHASE_PlaySound(entnum: i32, name: *const c_char, data: *const u8, length: i32, channels: i32, speed: i32, width: i32, vol: f32);
+        fn MQ_PHASE_StopChannel(slot: i32);
+        fn MQ_PHASE_StopAll();
+        fn MQ_PHASE_PlaySound(slot: i32, origin: *const f32, name: *const c_char, data: *const u8,
+                              frames: i32, rate: i32, width: i32, gain: f32) -> i32;
         fn MQ_PHASE_UpdateListener(origin: *const f32, forward: *const f32, right: *const f32, up: *const f32);
     }
 
@@ -445,6 +447,7 @@ mod engine {
         });
         let idx = snd_pick_channel(&mut pc, NUM_AMBIENTS, MAX_DYNAMIC_CHANNELS, entnum, entchannel, cl.viewentity, paintedtime);
         if idx == -1 { return null_mut(); }
+        MQ_PHASE_StopChannel(idx);
         if !(*chan(idx as usize)).sfx.is_null() { (*chan(idx as usize)).sfx = null_mut(); }
         chan(idx as usize)
     }
@@ -474,15 +477,24 @@ mod engine {
         (*target_chan).entnum = entnum;
         (*target_chan).entchannel = entchannel;
         SND_Spatialize(target_chan);
-        if MQ_PHASE_IsEnabled() != 0 { MQ_PHASE_UpdateSource(entnum, origin, fvol); }
         if (*target_chan).leftvol == 0 && (*target_chan).rightvol == 0 { return; }
         let sc = S_LoadSound(sfx);
         if sc.is_null() { (*target_chan).sfx = null_mut(); return; }
         (*target_chan).sfx = sfx as *mut c_void;
         (*target_chan).pos = 0;
         (*target_chan).end = paintedtime + (*sc).length;
-        if MQ_PHASE_IsEnabled() != 0 {
-            MQ_PHASE_PlaySound(entnum, (*sfx).name.as_ptr() as *const c_char, (*sc).data.as_ptr(), (*sc).length, if (*sc).stereo != 0 { 2 } else { 1 }, (*sc).speed, (*sc).width, fvol);
+        // Keep local UI, player sounds and loops on the software mixer.
+        // A spatial one-shot owns the slot until its end time or replacement.
+        if entnum != cl.viewentity && attenuation > 0.0 && (*sc).loopstart < 0
+            && (*sc).stereo == 0 && MQ_PHASE_IsEnabled() != 0
+        {
+            let slot = target_chan.offset_from(chan(0)) as i32;
+            let gain = (*target_chan).leftvol.max((*target_chan).rightvol) as f32 / 255.0;
+            if MQ_PHASE_PlaySound(slot, origin, (*sfx).name.as_ptr().cast(), (*sc).data.as_ptr(),
+                                  (*sc).length, (*sc).speed, (*sc).width, gain) != 0 {
+                (*target_chan).sfx = null_mut();
+                return;
+            }
         }
         let mut ch_idx = NUM_AMBIENTS;
         while ch_idx < NUM_AMBIENTS + MAX_DYNAMIC_CHANNELS {
@@ -499,9 +511,10 @@ mod engine {
     }
 
     #[no_mangle] pub unsafe extern "C" fn S_StopSound(entnum: i32, entchannel: i32) {
-        let mut i = 0;
-        while i < MAX_DYNAMIC_CHANNELS {
+        let mut i = NUM_AMBIENTS;
+        while i < NUM_AMBIENTS + MAX_DYNAMIC_CHANNELS {
             if (*chan(i)).entnum == entnum && (*chan(i)).entchannel == entchannel {
+                MQ_PHASE_StopChannel(i as i32);
                 (*chan(i)).end = 0;
                 (*chan(i)).sfx = null_mut();
                 return;
@@ -512,6 +525,7 @@ mod engine {
 
     #[no_mangle] pub unsafe extern "C" fn S_StopAllSounds(clear: i32) {
         if sound_started == 0 { return; }
+        MQ_PHASE_StopAll();
         total_channels = (MAX_DYNAMIC_CHANNELS + NUM_AMBIENTS) as i32;
         let mut i = 0;
         while i < MAX_CHANNELS {

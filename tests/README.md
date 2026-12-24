@@ -19,8 +19,21 @@ narrow slice of engine behavior by linking against the same sources.
 - `test_addr.cpp` — `UDP_AddrCompare` semantics against reference BSD
   sockaddr_in values.
 - `test_ringbuffer.cpp` — `CircleBuffer` producer/consumer correctness
-  under contention (wrap-around, underrun, and a multi-million-frame
-  concurrent SPSC hand-off).
+  under contention, including full DMA laps, clock resets, wraparound,
+  underruns, and a multi-million-frame concurrent SPSC hand-off.
+
+## Audio playback on macOS
+
+Run `python3 tests/verify_audio.py` after building the app. The test uses
+the local `id1/pak0.pak`, temporary settings, and a working default audio
+device. It plays demo1 three times with spatial audio, mute, and a console
+volume override. Each run checks the effective volume, the number of nonzero
+frames delivered to Core Audio, and PHASE event completion. These counters
+cannot verify the sound coming from the speakers.
+
+Use `MQ_AUDIO_TRACE=1` when launching the binary to print the counters
+at shutdown. The game reads saved launcher levels after `config.cfg`.
+Commands in `autoexec.cfg` and command-line overrides take precedence.
 
 ## verify-sim — the parallel-sim byte-exact gate
 
