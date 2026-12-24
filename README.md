@@ -7,7 +7,7 @@ The game logic runs in Rust, with Metal ray tracing, MetalFX upscaling and
 Core Audio or PHASE for sound. The project began as a way to learn Rust
 by porting a working engine one subsystem at a time.
 
-[Build and run](#build) · [FPS measurements](#performance) · [Tests and diagnostics](tests/README.md)
+[Build and run](#build) · [FPS measurements](#performance) · [Tests and diagnostics](tests/README.md) · [Branch integration and verification](STAGE_TEST_PLAN.md)
 
 https://github.com/user-attachments/assets/02becaa7-26ac-405a-abb8-07c354343af2
 
@@ -27,9 +27,11 @@ https://github.com/user-attachments/assets/02becaa7-26ac-405a-abb8-07c354343af2
 ## Rust Core Migration
 
 The Rust core builds as `libquakecore.a`. It includes the server, physics,
-QuakeC VM, networking, audio mixer, client and rendering front end. Three core
-C files remain in the build. `console.c`, `host.c` and `pr_exec.c` provide
-variadic functions and the `setjmp` recovery point. The platform layer
+QuakeC VM, networking, audio mixer, client and rendering front end. The build
+compiles two C files from `src/core/`. `console.c` and `host.c` handle
+variadic output and the `setjmp` recovery point. The QuakeC interpreter
+runs in Rust, with the variadic `PR_RunError` wrapper in
+`src/macos/pr_runerror.c`. The platform layer
 handles Metal command encoding, macOS windows and device integration.
 
 The differential tests compare selected Rust functions with frozen C
@@ -300,7 +302,7 @@ capture and loading-screen diagnostics.
 ```text
 Quake-Rusted-Metal/
 ├── src/core/                     # id Tech 1 engine core — C sources and headers
-│                                 # only 3 compiled: console.c, host.c, pr_exec.c (variadic shims)
+│                                 # compiled C shims are console.c and host.c
 ├── rust/                         # Rust core — compiled into libquakecore.a
 │   ├── quakecore/                #   spine · sim · client · QuakeC VM · net · sound · parsers · render front-end
 │   ├── difftest/                 #   differential parity harness — frozen C vs Rust
@@ -408,6 +410,8 @@ Beyond Quake's classic console variables, the Apple Silicon port adds:
 | `sv_simframes` | 0 | Self-terminate a scripted run after N hashed frames (verify-sim harness) |
 | `sv_debris` | 0 | QC bounce entities coming to rest leave permanent engine-owned debris chunks, simulated by the parallel set |
 | `sv_simprof` | 0 | Once-a-second `SV_Physics` ms/frame readout |
+| `r_rt_gi_halfres` | 0 | Set to 1 for a half-resolution diffuse bounce at RT quality 2 or higher. |
+| `r_rt_tg` | 0 | Ray-tracing threadgroup edge in threads. Choose 8, 16, 32 or 0 for automatic sizing. |
 | `r_svgf` | 0 | 0 off · 1 temporal reprojection · 2 full variance-guided SVGF |
 | `r_frameinterp` | 0 | MetalFX Frame Interpolation encode pass (macOS 15+) |
 | `r_rt_split_blas` | 1 | Split world (cached per map) + entity BLAS with 2-instance IAS + offset indirection; 0 = legacy whole-scene BLAS |

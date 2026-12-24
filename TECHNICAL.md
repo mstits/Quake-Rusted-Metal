@@ -81,8 +81,7 @@ tearing against a half-finished RT dispatch can't happen.
 The engine's game logic has been incrementally rewritten in Rust and linked into
 the same binary as `libquakecore.a`. The Apple frameworks stay native; the spine,
 simulation, the QuakeC VM, the client, the net drivers, parsers, and sound are all
-Rust now, under a hard byte-exactness gate. **59 modules live in `rust/quakecore`;
-only 2 compiled core `.c` files remain** — `console.c` + `host.c`, the
+Rust now, under a hard byte-exactness gate. **Only 2 compiled core `.c` files remain** — `console.c` + `host.c`, the
 irreducible variadic-`printf`/`setjmp` shims forwarding to `#[no_mangle]`
 Rust helpers (plus `com_va.c` in the Apple layer for the same reason). The whole render front-end is Rust, ported parity-first:
 `r_light`, `r_part` (rand-stream exact), `r_sprite`, `r_sky` (live half;
@@ -833,6 +832,8 @@ New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
 | Cvar                   | Default | Where                          | Effect                                                        |
 | ---------------------- | ------- | ------------------------------ | ------------------------------------------------------------- |
 | `vid_rtx`              | 1       | `vid_metal.cpp`                | Toggle path-tracing world                                     |
+| `r_rt_gi_halfres` | 0 | `vid_metal.cpp` | Separate diffuse GI pass at half width and height. Requires RT quality ≥ 2 and both GI pipelines. |
+| `r_rt_tg` | 0 | `vid_metal.cpp` | Square RT groups of 8, 16 or 32 threads per side. Invalid or oversized requests fall back to automatic sizing. |
 | `r_svgf`               | 0       | `vid_metal.cpp`                | 0 off, 1 reprojection, 2 full variance-guided                 |
 | `r_frameinterp`        | 0       | `vid_metal.cpp`                | MetalFX Frame Interpolation                                   |
 | `r_rt_split_blas`      | 1       | `vid_metal.cpp`                | Split world + entity BLAS with instance offsets (0 = legacy whole-scene BLAS) |

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Branch integration
+
+- Merged `audit-fixes-dharness1-5` and its ancestor `perf-gpu-levers` in `4d37d5c`. See the [integration record](STAGE_TEST_PLAN.md) for the exact tips, verification results and commands.
+- Added `r_rt_gi_halfres` and `r_rt_tg` as optional GPU controls. Both default to zero.
+- Moved both GitHub Actions jobs to `macos-latest` after the macOS 14 runner became unavailable.
+
 ### Loading and stability
 
 - Clear the loading plaque when a demo, save or map load fails. Skip the plaque when the demo list is empty.
@@ -23,7 +29,7 @@ All notable changes to this project will be documented in this file.
 - **Per-frame buffer churn eliminated** — `MQUploadRing`, a grow-only triple-buffered upload ring for every per-frame CPU→GPU buffer (RT vertex/index, TriTexInfo, dynamic lights, instance descriptors, entity BLAS buffers, particles). Rings rather than one reused buffer because `contents()` writes aren't hazard-tracked against in-flight GPU reads. The sprite pass swapped two `newBuffer` calls per sprite per frame for `setVertexBytes` + a static index strip.
 - **Occlusion-only rays end traversal at the first hit** — the key-light shadow, dynamic-light shadow, and ReSTIR visibility rays use an `accept_any_intersection` intersector; identical output, cheaper BVH walk.
 - **Toolchain** — `lto = "fat"` + `codegen-units = 1` for `libquakecore.a`, `target-cpu=native` (Rust) and `-mcpu=native` (C/C++/ObjC). Byte-exact determinism re-verified by `tests/verify_sim.sh` after the flag change.
-- **Benchmark harness** — `tests/bench_timedemo.sh` + a `-timedemoexit` engine flag run unattended timedemo sweeps with per-demo mean/min/max/stdev and `MQ_BENCH_ARGS` A/B support. The harness forces fullscreen: windowed presents are compositor-paced to the panel's ~100 Hz adaptive cadence, so windowed timedemos read ~99 fps regardless of engine cost. `r_gpuprofile` now separates semaphore wait, `nextDrawable` wait, CPU encode, and true per-command-buffer GPU time (60-frame averages). The `sv_parallel 2` self-check reuses persistent snapshot buffers instead of two ~1 MB allocations per frame.
+- **Benchmark harness** — `tests/bench_timedemo.sh` + a `-timedemoexit` engine flag run unattended timedemo sweeps with per-demo mean/min/max/stdev and `MQ_BENCH_ARGS` A/B support. The harness requests fullscreen. Display pacing can still affect results. `r_gpuprofile` now separates semaphore wait, `nextDrawable` wait, CPU encode, and true per-command-buffer GPU time (60-frame averages). The `sv_parallel 2` self-check reuses persistent snapshot buffers instead of two ~1 MB allocations per frame.
 
 ### Rust Core Migration
 
@@ -33,7 +39,7 @@ All notable changes to this project will be documented in this file.
 - **SV_FlyMove extracted + diff-tested** (PIVOT step 3) — the sliding-clip loop now lives in `sv_phys_pure::fly_move` behind a driver trait isolating the impure edges (traces, FL_ONGROUND bookkeeping, QuakeC impact callbacks); 200k scripted moves bit-exact across every exit path, and the engine rewiring verified an observable no-op (bit-identical 600-frame STATEHASH streams pre/post). Plus `ftos`/`vtos`/`changeyaw` pure cores with parity suites (formatting verified against macOS printf including half-even ties).
 - **Panic-class sweep** — the dominant port defect class (Rust bounds-checks turning C's guarded/benign OOB into aborts on hostile input) swept across the client parsers, QuakeC builtins, command buffer, keys, and menu: truncated svc_sound/svc_spawnstatic messages, hostile svc_setview entities, precache-table exhaustion, oversized command lines, and unbounded name cvars now clamp or no-op exactly where C fell through, instead of aborting.
 
-The engine's game logic has been incrementally ported from C to Rust (compiled into `libquakecore.a`, linked into the same binary, validated **byte-for-byte** against the frozen C original by a differential harness — **27 differential suites**). The engine is now almost entirely Rust: **57 modules in `rust/quakecore`**, with **only 2 compiled core `.c` files remaining** — `console.c`/`host.c`, the irreducible variadic-`printf`/`setjmp` shims. The entire render front-end ported parity-first. The C version of a module is removed from `build.sh` only after its Rust replacement passes byte-exact parity. See [PLAN.md](PLAN.md) / [PIVOT.md](PIVOT.md).
+The engine's game logic has been incrementally ported from C to Rust (compiled into `libquakecore.a`, linked into the same binary, validated **byte-for-byte** against the frozen C original by a differential harness). The engine is now almost entirely Rust: **57 modules in `rust/quakecore`**, with **only 2 compiled core `.c` files remaining** — `console.c`/`host.c`, the irreducible variadic-`printf`/`setjmp` shims. The entire render front-end ported parity-first. The C version of a module is removed from `build.sh` only after its Rust replacement passes byte-exact parity. See [PLAN.md](PLAN.md) / [PIVOT.md](PIVOT.md).
 
 - **Simulation** — `world` (BSP hull tracing), `sv_phys`, `sv_move`, `sv_main`, `sv_user`. The **edict arena moved into Rust ownership** (`pr_edict_arena`), unblocking the parallel sim: `rust/bench` shows `SV_Move` collision scaling **~14× across cores, bit-identical to single-threaded** (work-stealing `workpool` + `sim_islands` scaffolding).
 - **QuakeC VM** — `pr_exec` (bytecode dispatch), `pr_edict` (`progs.dat` load + field parsing), `pr_cmds` (builtins). Bounds-checked; untrusted bytecode can't escape the arena.

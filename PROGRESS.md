@@ -1,5 +1,7 @@
 # Engineering Progress Report: Quake Apple Silicon Modernization
 
+> This report records earlier development milestones. See the [integration record](STAGE_TEST_PLAN.md) for merged branches and test results, and the [README](README.md#performance) for current FPS measurements.
+
 ## Rust Core Migration — June 2026
 
 **State:** Alongside the Metal renderer, the engine's game logic has been ported from C to Rust — compiled into `libquakecore.a`, linked into the same binary, and validated **bit-for-bit** against the frozen C original (**27 differential suites**, compared on `.to_bits()` equality). The engine is now almost entirely Rust: **57 modules in `rust/quakecore`**, with **only 2 compiled core `.c` files remaining**. [PLAN.md](PLAN.md) Phases 0–4 are landed (pure leaves → untrusted parsers → QuakeC VM → the simulation-ownership pivot), plus the spine, client, net drivers, sound system, and the renderer phase (software rasterizer deleted, path-traced-only).
