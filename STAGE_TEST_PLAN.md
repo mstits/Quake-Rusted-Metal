@@ -51,6 +51,21 @@ screen. The cause of the originally reported hang remains unconfirmed.
 The optional GI and threadgroup experiments below use separate settings
 and have no claimed speedup in these results.
 
+### Reading the benchmark data
+
+The [M4 Max CSV](docs/benchmarks/m4-max-33da1b0.csv) records the tests
+of Rust build `33da1b0` and Metal-Quake `c9af3c5`. The CSV retains the
+original `Quake-Rust-Metal` build label. Each row is one eight-second
+sample following warm-up. `high-res` used a window. `ultra` and `low`
+rendered offscreen. All runs used a 2560×1920 target.
+
+Group the rows by profile and build. The README uses the median of the
+three `mean_fps` values and the maximum of the three `peak_1s_fps` values.
+`median_ms` and `p99_ms` describe intervals between GPU completions
+inside that run. A higher p99 means longer gaps at the slow end.
+See the [profile definitions](tests/README.md#metal-frame-rates)
+before repeating the comparison.
+
 ## 1. Build
 
 ```sh

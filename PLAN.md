@@ -1,4 +1,14 @@
-# Quake-Rust-Metal — Oxidation Plan
+# Quake Rusted Metal migration plan
+
+The engine now links `libquakecore.a` with the native platform layer.
+The core C build is down to `console.c` and `host.c`. Simulation, the
+QuakeC VM, networking, sound, the client and the rendering front end
+have moved to Rust. See [current ownership](TECHNICAL.md#code-and-ownership)
+and [test coverage](tests/README.md). The original plan below records
+the proposed ordering and design goals. Its counts and safety goals
+describe that stage of development.
+
+## Historical record
 
 Incrementally port the Quake engine **core** from C to Rust while keeping the
 Apple-native layer (Metal, MetalFX, Metal RT, MPS/MPSGraph, CoreML/ANE, PHASE,

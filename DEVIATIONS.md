@@ -1,8 +1,25 @@
-# DEVIATIONS.md — Hostile-Input Behavior Register
+# Engine behavior differences from the C reference
 
-Every deviation from the frozen 1996 C reference (`src/core/`) on hostile or
-malformed input is documented here. IDs are referenced from inline comments in
-the Rust (`D-*-n`).
+This register lists intentional changes for malformed data and engine
+edge cases. The Rust sources reference the IDs below. The [audit report](AUDIT_REPORT.md)
+records the findings that motivated them. Counts in the original entries
+refer to the tests at that time. See [current validation](STAGE_TEST_PLAN.md)
+for the integrated build.
+
+## Loading and playback recovery
+
+| Trigger | Current behavior | Source |
+| --- | --- | --- |
+| Demo list has no next entry | Skip opening the loading plaque. | [cl_main.rs](rust/quakecore/src/cl_main.rs) |
+| Demo cannot open or stops before sign-on | End the loading state. Start timedemo counters only after playback starts. | [cl_demo.rs](rust/quakecore/src/cl_demo.rs) |
+| Save cannot open, has a version mismatch or fails to spawn its map | Release the plaque and close the file if opened. | [host_cmd.rs](rust/quakecore/src/host_cmd.rs) |
+| End of loading | Clear the plaque draw flag and resume screen updates. | [screen.rs](rust/quakecore/src/screen.rs) |
+
+The [loading regression test](tests/verify_loading.py) exercises a
+missing demo during reconnect and normal map changes. The remaining
+rows describe code paths rather than separate runtime test results.
+
+## Audit conventions
 
 **Policy (fix pass, 2026-12):** fixes land in Rust only; the frozen C stays
 pristine as the difftest oracle. On *valid* input every fix is
@@ -445,29 +462,16 @@ green after every fix batch.
   precache name format). Gates at close: parity 1/1 (all cases), lib 50/50,
   workspace 133/0, clippy: 0 warnings in new files.
 
-## Remaining open items (tracked; the deferred list above is all done)
+## Outstanding audit validation
 - Hostile-server runtime replay: the P2 warn-and-skip conversions (D-CL-12..17)
   are compile+parity verified; a live desync exercise against a hostile server
   would close the last runtime-verification gap. (The sv_main difftest suite
   — the last P5 harness item — is done: D-HARNESS-4.)
 
-## Performance cvars (optional paths, default OFF — no behavioral deviation)
-These don't change game behavior on valid input; they are renderer performance
-levers the compile+test machine can A/B. All default to the shipping path.
-- `r_rt_gi_halfres` (default 0): moves the diffuse-GI bounce (rtQuality >= 2)
-  out of `raytraceMain` into a separate half-resolution pass
-  (`giHalfRes` + `applyGI`, own Metal library so a compile failure there cannot
-  take down the main RT pipeline). Same estimator constants as the inline loop
-  (keyDirCenter, albedo/BSP-light factors, sky bounce); hit position is
-  reconstructed from the normalized depth buffer (depth = dist/100000), one
-  bounce per 2x2 quad. 4x fewer GI bounce rays. The tone map is deferred to
-  `applyGI` so GI sums pre-tonemap exactly like the inline path; SVGF and the
-  denoiser still read the final color. Unverified runtime: shader compiles at
-  runtime (no offline Metal compiler here); if the GI library fails to build
-  the path disarms and inline GI keeps rendering.
-- `r_rt_tg` (default 0 = auto): RT dispatch threadgroup shape override
-  (8/16/32 square edge). Auto derives TEW x maxTotal/TEW. Occupancy A/B knob
-  for the register-bound intersector pipeline.
-- `metalfx_scale` (settings file, default 2.0, existing): RT internal
-  resolution scale consumed by the MetalFX temporal path.
-- `r_svgf` (default 0, existing): mode 2 adds variance-aware moment tracking.
+## Optional rendering differences
+
+`r_rt_gi_halfres 1` samples diffuse lighting on a half-size grid.
+Reconstructed lighting can differ from the inline path. `r_rt_tg` changes
+dispatch geometry. Neither setting changes the server simulation.
+See [renderer controls](TECHNICAL.md#13-cvar-reference) and the
+[comparison protocol](STAGE_TEST_PLAN.md) for the defaults and test method.

@@ -1,4 +1,12 @@
-# Rasterizer Front-End — Decision Proposal
+# Render front-end decision
+
+Option A was implemented. Rust gathers the scene, and Metal renders the
+world, particles and sprites. The indexed image now carries the HUD,
+console and menus. See the [active frame pipeline](TECHNICAL.md#metal-frame-pipeline)
+and [current feature status](PROGRESS.md#options-and-limits).
+The estimates below describe the choices at decision time.
+
+## Historical record
 
 > **DECIDED: Option A, parity-first (2026-06-10).** The premise that made A risky —
 > "no byte-exact safety net (visual-capture verification only)" — turned out to be

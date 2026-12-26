@@ -1,4 +1,13 @@
-# Phase 4 — the ownership pivot (making the parallel sim real)
+# Simulation ownership and parallel physics
+
+The entity arena now lives in [pr_edict_arena.rs](rust/quakecore/src/pr_edict_arena.rs).
+[sv_phys.rs](rust/quakecore/src/sv_phys.rs) selects the hybrid path by
+default. QuakeC and order-sensitive work remain serial. The historical
+scaling figure below applies to a collision benchmark. For gameplay FPS
+see [measurements](README.md#performance). For state comparisons see
+[the test guide](tests/README.md).
+
+## Historical record
 
 `rust/bench` proved the payoff empirically: a full `SV_Move` (world-hull trace +
 entity box-hull clips) over real id1 geometry scales **~14× across 12P+4E cores**,

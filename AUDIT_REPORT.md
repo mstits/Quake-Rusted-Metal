@@ -1,4 +1,13 @@
-# Quake: Rusted Metal — Adversarial Audit Report
+# Quake Rusted Metal audit report
+
+This is a historical audit. Read the remediation outcome in section 10
+before interpreting the original findings. File offsets, counts and local
+log paths belong to the audited snapshot. The [behavior register](DEVIATIONS.md)
+tracks the changes relative to C. The [later validation record](STAGE_TEST_PLAN.md)
+covers loading, audio, simulation and rendering. These checks do not
+resolve the outstanding network replay item.
+
+## Historical record
 
 Date: 2026-12-23 · Scope: full repository (~100k lines: rust/ 50.6k, src/core/ 37.9k, src/macos/ 11.8k)
 Method: 11 parallel audit units (8 territory squads + 3 re-dispatched slices), each doing line-by-line reads against the frozen 1996 C references and canonical id Software 1.06/1.09 sources; every CRITICAL and HIGH finding below was then independently re-verified by direct source reads before inclusion. Findings ledger: `~/.hermes/cache/scratch/audit_parent_findings.jsonl` (78 entries + squad rollups).

@@ -1,4 +1,13 @@
-# Quake: Rusted Metal — audit fixes, hostile-input deviations, parity harnesses
+# Audit branch integration notes
+
+The changes from [264cfa7](https://github.com/mstits/Quake-Rusted-Metal/commit/264cfa7)
+reached `main` through [4d37d5c](https://github.com/mstits/Quake-Rusted-Metal/commit/4d37d5c)
+along with the GPU changes. The remote topic branches were deleted after
+their commit ancestry was verified. See [integration and validation](STAGE_TEST_PLAN.md)
+for the resulting build. The original review text below records the
+scope and results available before integration.
+
+## Historical record
 
 Branch: `audit-fixes-dharness1-5` at commit 264cfa73bbbd469e4202b32377b73a95af62dbc8 (50 files changed, 9459 insertions, 229 deletions vs main d4ff91b).
 

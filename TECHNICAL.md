@@ -1,145 +1,187 @@
-# Metal Quake — Technical Architecture
+# Quake Rusted Metal architecture
 
-Deep dive into the engine architecture. This document covers what the code
-does, why it's shaped that way, and the trade-offs behind each design
-choice. For a feature-level summary of what's shipped, see `CHANGELOG.md`
-and `PROGRESS.md`; for build / run steps see `README.md`.
+[Build and play](README.md) · [Tests](tests/README.md) · [Behavior changes](DEVIATIONS.md) · [Console reference](#13-cvar-reference)
 
-## Top-level pipeline
+Start with the host loop if a game state is wrong. Start with the frame
+pipeline if the state is correct but the screen is wrong. A successful
+GPU completion alone cannot tell you whether the client completed sign-on.
 
-The Metal path tracer is the **sole world renderer** — the 1996 software
-rasterizer has been deleted. A Metal compute kernel path-traces the world
-into its own texture (and an RT depth texture); particles and sprites
-render in **dedicated Metal billboard passes** depth-tested against that
-RT depth; the legacy 8-bit `vid.buffer` carries **only the 2D overlay**
-(HUD / console / menu). A fragment shader composites the overlay over the
-path tracer by a palette-index sentinel (index 254 reveals the RT image).
+| If you are investigating | Start here |
+| --- | --- |
+| Saved settings or resolution | [Startup](#settings-and-startup) and [launcher precedence](#10-launcher-and-configuration) |
+| A stopped game or stuck plaque | [Host frame](#host-frame-and-simulation) and [loading](#loading-and-recovery) |
+| Wrong textures or flickering geometry | [Frame lifetime](#metal-frame-pipeline) and [instance offsets](#why-the-indirection) |
+| Lighting noise or soft edges | [Filtering](#5-ray-tracing-and-filtering) and [ReSTIR](#6-restir-direct-lighting) |
+| Audio or controller issues | [Sound routing](#8-audio) and [input](#9-input) |
+| A slow build or low FPS | [Build](#11-build-and-distribution) and [measurement](#performance-measurement) |
+
+## Code and ownership
 
 ```mermaid
 flowchart TB
-    subgraph Engine[Engine core — Rust libquakecore.a + thin C shims]
-        Host[Host_Frame] --> Physics[SV_Physics · Rust-owned edicts]
-        Physics --> Prediction[CL_SendMove + prediction · Rust]
-        Prediction --> RenderView[R_RenderView — gathers particles/sprites + draws 2D overlay into vid.buffer]
-        Host --> SoundMix[S_Update + SND_Paint · Rust snd_mix]
-    end
-
-    subgraph RT[Metal RT path]
-        BuildWorld[BuildRTXWorld] --> Atlas[Texture atlas + meshlets]
-        BuildWorld --> IAS[Instance AS over split BLAS - world cached per map]
-        BuildWorld --> EmissiveList[Emissive triangle list for ReSTIR]
-        IAS --> RTKernel[raytraceMain compute kernel]
-        EmissiveList --> RTKernel
-        Atlas --> RTKernel
-        RTKernel --> RTOutput[RT output texture 640x480]
-        RTKernel --> RTDepth[RT depth texture]
-        RTOutput --> SVGF[SVGF reproject + variance]
-        SVGF --> Denoise[Bilateral atrous OR MPS Gaussian]
-    end
-
-    subgraph Billboards[Metal billboard passes]
-        Particles[Particle pass]
-        Sprites[Sprite pass]
-    end
-
-    RenderView --> Particles & Sprites
-    RTDepth -.depth test.-> Particles & Sprites
-    Denoise --> Particles --> Sprites
-    Sprites --> MetalFX[MetalFX Temporal 640x480 to 1280x960]
-    MetalFX --> Composite[Compositor fragment shader]
-    RenderView -->|2D overlay| Composite
-    Composite --> FrameInterp[Frame Interpolator optional]
-    FrameInterp --> Drawable[CAMetalDrawable present]
-
-    subgraph Audio
-        SoundMix --> CoreAudio[Core Audio ring buffer]
-        SoundMix --> PHASE[PHASE spatial with BSP occluder]
-    end
-
-    subgraph Input
-        Mouse[CGEvent deltas] --> Host
-        Keyboard[Carbon keymap + FlagsChanged] --> Host
-        Controller[GCController + gyro] --> Host
-    end
-
-    subgraph UI[SwiftUI launcher]
-        Launcher[MetalQuakeLauncher] -->|MQBridge C ABI| Host
-        Launcher -->|MQSharePlayManager| GroupActivities[SharePlay]
-    end
+    App["AppKit event loop in sys_macos.m"] --> API["C ABI and shared layouts"]
+    API --> Core["Rust quakecore static library"]
+    Core --> Server["Server, physics and QuakeC"]
+    Core --> Client["Client, sound and view"]
+    Core --> IO["Filesystem, commands and network drivers"]
+    Client --> Metal["Metal renderer in vid_metal.cpp"]
+    Client --> Sound["Core Audio and PHASE"]
+    IO --> Net["Network.framework transport"]
 ```
 
-Every box that writes a Metal command buffer is on its own `MTLCommandBuffer`
-with an `MTLSharedEvent` sync. The RT + denoise + temporal buffer (`pCmdCompute`)
-runs in parallel with the composite + HUD buffer (`pCmdRender`); the render
-side waits on a shared event before presenting the drawable so composite
-tearing against a half-finished RT dispatch can't happen.
+[build.sh](build.sh) is the source of truth for the linked app. Rust
+exports C ABI entry points with the `engine` feature. Shared headers and
+generated bindings describe layouts on both sides. See
+[quakecore/build.rs](rust/quakecore/build.rs) and
+[the engine modules](rust/quakecore/src/lib.rs).
 
----
+- `src/core/console.c` and `src/core/host.c` retain variadic entry points
+  and the host recovery boundary. `src/macos/com_va.c` and
+  `src/macos/pr_runerror.c` handle additional variadic calls.
+- The remaining C sources under `src/core` are useful for reference.
+  The differential harness compiles selected C routines alongside Rust
+  for tests. The app links a single engine implementation.
+- Rust owns the entity arena, parsers, QuakeC interpreter, client and
+  render front end. Shared global state and raw pointers still cross the
+  ABI. Release builds use `panic = "abort"`. Check the [audit](AUDIT_REPORT.md)
+  and [deviation register](DEVIATIONS.md) for specific malformed-input cases.
 
-## Rust core migration
-
-The engine's game logic has been incrementally rewritten in Rust and linked into
-the same binary as `libquakecore.a`. The Apple frameworks stay native; the spine,
-simulation, the QuakeC VM, the client, the net drivers, parsers, and sound are all
-Rust now, under a hard byte-exactness gate. **Only 2 compiled core `.c` files remain** — `console.c` + `host.c`, the
-irreducible variadic-`printf`/`setjmp` shims forwarding to `#[no_mangle]`
-Rust helpers (plus `com_va.c` in the Apple layer for the same reason). The whole render front-end is Rust, ported parity-first:
-`r_light`, `r_part` (rand-stream exact), `r_sprite`, `r_sky` (live half;
-dead compositors deleted), `r_efrag`, and `r_main`+`r_misc` (frame setup,
-PVS marking, R_RenderView orchestration, the shared render globals) —
-each slice bit-exact against its frozen C before retirement. Other
-variadic/`setjmp` shims (`com_va`, `pr_runerror`, `host_native`, `d_stubs`) live
-under `src/macos/`. Already-ported `.c` files stay on disk as the diff-test
-reference but are not compiled.
-
-**Build seam.** `rust/quakecore` is a `crate-type = ["staticlib"]` crate. `build.sh`
-runs `cargo build --release --features engine` and adds `libquakecore.a` to the link
-line alongside the C objects. A ported module exposes `#[no_mangle] pub extern "C"`
-wrappers under the canonical C names (`SV_Physics`, `MSG_ReadCoord`, `S_PaintChannels`,
-…); the C original is deleted from `build.sh` in the same commit that enables the
-wrapper. `bindgen` mirrors the C structs (`edict_t`, `sizebuf_t`, `model_t`, …) as
-`#[repr(C)]`; `cbindgen` emits the reverse header. `jemalloc` is the global allocator
-for the engine build (the difftest harness keeps system malloc).
-
-**Differential harness (`rust/difftest`).** The non-negotiable constraint is
-byte-exactness — ported code must reproduce the C *bit-for-bit* so original demos
-still replay and existing servers still connect. Each module keeps a frozen copy of
-the original C (`cref/*_ref.c`) compiled with `-ffp-contract=off`; the harness fuzzes
-both implementations and asserts equality on `.to_bits()` (not `==`, so `-0.0` and
-`NaN` payloads are caught). **29 differential suites** live in `rust/difftest`
-(33 workspace test suites in total, all green) and cover the math, parsers, VM, sound
-kernels, view, and net framing. The C is retired only once its suite is green.
+## Settings and startup
 
 ```mermaid
-flowchart LR
-    Input[fuzzed / corpus input] --> C[cref/*_ref.c<br/>frozen original]
-    Input --> R[quakecore Rust port]
-    C --> CB[result.to_bits]
-    R --> RB[result.to_bits]
-    CB --> Eq{bit-identical?}
-    RB --> Eq
-    Eq -->|yes| Promote[retire C from build.sh]
-    Eq -->|no| Fail[test fails — port is wrong]
+flowchart TB
+    Root["Resolve working directory and game pack"] --> Defaults["MQ_InitSettings"]
+    Defaults --> File["Read id1/metal_quake.cfg"]
+    File --> Init["Host_Init and video initialization"]
+    Init --> Bench{"Benchmark mode?"}
+    Bench -->|No| Swift["Read saved launcher preferences"]
+    Bench -->|Yes| Apply["Apply engine settings"]
+    Swift --> Apply
+    Apply --> Scripts["Process queued startup commands"]
 ```
 
-**Memory safety.** The parsers that consume untrusted input — `model.c`
-(`.bsp`/`.mdl`/`.spr`), `cl_parse.c` (network `svc_*`), `qcommon` MSG/SZ, `snd_mem`
-WAV — are the classic Quake exploit surface. In Rust they read through bounds-checked
-cursors: an over-read returns a clamped error instead of walking off the buffer.
-Valid input stays bit-identical; malformed input that crashed the C build returns
-cleanly.
+[sys_macos.m](src/macos/sys_macos.m) uses the working directory by default.
+On a Finder launch without `-basedir`, if the pack is missing there,
+the app checks two directories above the bundle. This supports
+`build/Quake.app` in a checkout. An explicit `-basedir` sets the engine's
+search base. Settings and cache paths still use the working directory.
 
-**Parallel simulation.** The performance story needs Rust to *own* the entity state —
-you cannot get `Send`/`Sync`-guaranteed parallelism while C mutates the global edict
-arena freely. That pivot is landed: `pr_edict_arena` owns the arena behind the
-`EDICT_NUM`/`ED_Alloc` accessors, and `rust/bench` validates the recipe — a full
-`SV_Move` (world-hull trace + per-entity box clips) over real id1 geometry scales
-**~14× across 12P+4E cores, bit-identical to single-threaded** via a work-stealing
-dispatcher (`workpool`) and entity islanding (`sim_islands`). Amdahl on the serial
-QuakeC `think` spine bounds end-to-end frame speedup below that collision figure —
-see [PIVOT.md](PIVOT.md).
+[Metal_Renderer_Main.cpp](src/macos/Metal_Renderer_Main.cpp) initializes
+medium RT quality, a scale of 2, spatial scaling mode, Core Audio and an
+effects volume of 0.7. A saved game configuration can change those values.
+The settings file contains numeric key/value pairs and accepts comment lines.
 
----
+`VID_Init` allocates textures before the later launcher preference sync.
+Changing `metalfx_scale` requires a restart. The renderer accepts 1 through
+4 and uses 2 outside that range. It rounds the scaled height and derives
+width from the output aspect ratio unless stretch is selected. A 4:3
+target at scale 2 gives 640×480. Read the startup line beginning
+`MetalFX: internal RT resolution` to verify the actual size.
+
+## Host frame and simulation
+
+```mermaid
+sequenceDiagram
+    participant OS as macOS
+    participant H as Rust host
+    participant S as Local server
+    participant C as Client
+    participant V as Video and sound
+    OS->>H: Pump input and pass elapsed time
+    H->>H: Filter frame, run commands and poll network
+    opt Local game
+        H->>S: Send input and advance server
+        S->>S: Run clients, QuakeC and physics
+        S-->>C: Send client messages
+    end
+    H->>C: Read server or demo messages
+    H->>V: Update screen then sound
+```
+
+The [host](rust/quakecore/src/host.rs) handles local and remote games
+differently. Local input reaches the server before its simulation step.
+Remote play sends commands to the peer. Demo playback supplies recorded
+messages. Dedicated servers skip the graphical client. The host cap
+defaults to 0 on clients and 72 on dedicated servers.
+
+[Server physics](rust/quakecore/src/sv_phys.rs) keeps order-sensitive
+QuakeC and entity interactions on the main thread. With `sv_parallel 1`,
+it selects safe entities for worker execution. Forced retouch uses the
+serial path. `sv_parallel 2` adds a snapshot-based comparison against
+serial execution. `tests/verify_sim.sh` separately compares state hashes
+from two dedicated runs. Do not use self-check timings to estimate
+gameplay performance.
+
+### Client messages and network paths
+
+[net_main.rs](rust/quakecore/src/net_main.rs) selects a driver through
+the network table. Local games use [loopback](rust/quakecore/src/net_loop.rs).
+Network games combine [datagram handling](rust/quakecore/src/net_dgrm.rs)
+with the [native transport](src/macos/net_apple.cpp). A demo reads
+recorded messages through [cl_demo.rs](rust/quakecore/src/cl_demo.rs).
+These sources converge in the [client parser](rust/quakecore/src/cl_parse.rs).
+
+```mermaid
+flowchart TB
+    Local["Local server"] --> Loop["Loopback driver"]
+    Remote["Remote peer"] --> UDP["Network.framework and datagram driver"]
+    Loop --> Live["Network message"]
+    UDP --> Live
+    Live --> Read["CL_GetMessage"]
+    Demo["Demo file"] --> Read
+    Read --> Parse["Parse server message and update client"]
+```
+
+A demo can reproduce client parsing and rendering without exercising
+network transport. Test the transport separately when investigating a
+connection issue.
+
+## Loading and recovery
+
+```mermaid
+flowchart TB
+    Request["Map change or reconnect"] --> Ready{"Connected and fully signed on?"}
+    Ready -->|Yes| Plaque["Draw one loading frame"]
+    Plaque --> Hold["Suspend regular screen updates"]
+    Ready -->|No| Load["Process the load"]
+    Hold --> Load
+    Load -->|Sign-on complete| Clear["End loading and request redraw"]
+    Load -->|Handled load failure| Clear
+    Clear --> Draw["Draw game or console"]
+```
+
+[screen.rs](rust/quakecore/src/screen.rs) distinguishes the one-frame
+`scr_drawloading` flag from `scr_disabled_for_loading`, which suppresses
+subsequent updates. `SCR_EndLoadingPlaque` clears both. Successful sign-on
+and handled failures must release the screen. Follow [cl_main.rs](rust/quakecore/src/cl_main.rs),
+[cl_demo.rs](rust/quakecore/src/cl_demo.rs) and
+[host_cmd.rs](rust/quakecore/src/host_cmd.rs) for the demo list, missing
+demo, failed save and map paths. The [loading test](tests/README.md#loading-and-screenshots)
+checks both a normal transition and a missing demo during reconnect.
+
+## Metal frame pipeline
+
+```mermaid
+flowchart TB
+    Slot["Wait for a free frame slot"] --> Target{"Output mode"}
+    Target -->|Window| Window["Acquire drawable"]
+    Target -->|Offscreen| Private["Select private target"]
+    Window --> World["BuildRTXWorld and upload frame data"]
+    Private --> World
+    World --> Compute["Encode RT, filtering and billboards"]
+    World --> Render["Encode composite and HUD"]
+    Compute --> Queue["GPU executes compute before composite"]
+    Render --> Queue
+    Queue --> Done["Present if windowed and retire frame slot"]
+```
+
+[vid_metal.cpp](src/macos/vid_metal.cpp) uses three frames in flight.
+The CPU acquires a slot before updating shared upload data. Compute and
+render command buffers are enqueued in order, then encoded concurrently
+with `dispatch_apply`. The render completion handler releases the slot.
+Parallel CPU encoding still preserves GPU dependencies. The diagnostic
+capture hook copies the composited drawable before presentation and
+encodes the PNG after GPU completion.
 
 ## 1. Compositing: RT world + 2D overlay + billboard passes
 
@@ -149,8 +191,10 @@ now holds **only the 2D overlay** — HUD, console, menu — drawn by the Rust
 `draw`/`sbar`/`console`/`screen` modules. The world region of that buffer
 is cleared to palette index **254**, the RT sentinel.
 
-- `R_RenderView` clears the world region to index 254, gathers the frame's
-  particles and sprites for their Metal passes, and draws the 2D overlay.
+- [r_main.rs](rust/quakecore/src/r_main.rs) gathers the visible scene.
+  [screen.rs](rust/quakecore/src/screen.rs) orchestrates the view and
+  draws the HUD, console, menus and loading state over it.
+
 - Particles and sprites render in **dedicated Metal billboard passes**
   (textured/colored quads) depth-tested against the path tracer's
   `_pRTDepthTexture`, so they occlude against world geometry correctly —
@@ -159,52 +203,27 @@ is cleared to palette index **254**, the RT sentinel.
   `rtTex` (the path-traced output) instead of the palette LUT. Any other
   index goes through normal palette conversion, drawing the 2D overlay.
 
-This keeps all the engine state (animations, particles, lightmaps,
-monster AI) running exactly as 1996 Quake while the world surface and the
-particle/sprite billboards are all Metal.
-
----
-
 ## 2. Ray tracing acceleration structures
 
-The RT shader takes an `instance_acceleration_structure` and a small
-per-instance metadata offset buffer. There are two CPU-side paths that
-target the same shader:
-
 ```mermaid
-flowchart LR
-    subgraph Split["Split BLAS path — default"]
-        WGeom[World-only tris] --> WBLAS[World BLAS - cached per map]
-        EGeom[Entity-only tris] --> EBLAS[Entity BLAS - refit per frame]
-        WBLAS --> SIAS[2-instance IAS]
-        EBLAS --> SIAS
-        SOff["offsets = 0 and worldTriCount"] --> SIAS
-    end
-
-    subgraph Unified[Unified BLAS path — r_rt_split_blas 0]
-        UGeom[World + entity tris] --> UBLAS[Unified BLAS]
-        UBLAS --> UIAS[1-instance IAS]
-        UOff["offsets = 0"] --> UIAS
-    end
-
-    SIAS --> Shader[raytraceMain]
-    UIAS --> Shader
-
-    SOff -.-> Shader
-    UOff -.-> Shader
-
-    Shader -->|"indices/vertices/triTexInfos[offset + primId]"| Metadata[Unified-buffer reads]
+flowchart TB
+    Geometry["World and animated entities"] --> Split{"r_rt_split_blas"}
+    Split -->|1| World["Cached world BLAS"]
+    Split -->|1| Entities["Dynamic entity BLAS"]
+    World --> Two["Two-instance IAS"]
+    Entities --> Two
+    Split -->|0| Whole["Whole-scene BLAS"]
+    Whole --> One["Single-instance IAS"]
+    Two --> Event["Signal shared event"]
+    One --> Event
+    Event --> Trace["Ray dispatch waits on GPU"]
 ```
 
-The split path is the default: the world BLAS builds once per map, so the
-per-frame GPU build work is only the (small) entity BLAS plus a 2-instance
-IAS. Before the flip, the unified path rebuilt the whole scene's BLAS every
-frame and the IAS build's `waitUntilCompleted` drained it on the CPU —
-an `r_gpuprofile` phase split read ~6.5-6.9 ms/frame on e1m1; the same
-phase now reads ~0.3 ms. No CPU waits remain anywhere in the build path:
-the IAS command buffer signals a `MTLSharedEvent` that the RT dispatch
-GPU-waits on, and BLAS→IAS ordering rides same-queue commit order plus
-hazard tracking.
+A bottom-level acceleration structure (BLAS) indexes triangles. An
+instance acceleration structure (IAS) references the BLAS objects.
+The default split path caches the world per map. The unified path is
+available for comparison. The GPU waits for the IAS build through a
+shared event, so the CPU can continue encoding commands.
 
 ### Why the indirection
 
@@ -238,14 +257,10 @@ at the cost of one extra BVH traversal level the hardware handles natively.
 
 ### BLAS refit
 
-On stable-topology frames (same triangle count as the prior frame) both
-build paths call `refitAccelerationStructure` instead of a full rebuild,
-which is 3-5× faster on Apple Silicon: the unified path refits the
-whole-scene BLAS, the split path refits the entity BLAS (monsters
-animating, projectiles moving — vertex data changes, topology doesn't).
-Topology-change frames (map load, entity entering/leaving the PVS) fall
-back to full rebuild, anchored on BLAS existence so map changes and mode
-switches can never refit a stale structure.
+The renderer can refit an existing structure when the triangle count
+is stable and the required BLAS exists. A map change, mode change or
+topology change can require a rebuild. Compare the BuildRTX phases with
+`r_gpuprofile 1` when diagnosing a slow transition.
 
 ### Per-frame upload rings
 
@@ -293,110 +308,80 @@ rtQuality, underwaterFlag, emissiveCount, useReSTIR) stay as direct
 `setBytes` at their per-slot positions.
 
 ```mermaid
-flowchart LR
-    subgraph CPU[CPU — BuildRTXWorld + dispatch]
-        VB[RTVertexBuffer] --> ENC[ArgumentEncoder]
-        IB[RTIndexBuffer] --> ENC
-        TB[TriTexInfoBuffer] --> ENC
-        DB[DynLightBuffer] --> ENC
-        OB[InstanceOffsetsBuffer] --> ENC
-        EB[EmissiveTriBuffer] --> ENC
-        ENC --> ArgBuf["Arg buffer at slot 5"]
-    end
-
-    subgraph GPU[GPU — raytraceMain]
-        ArgBuf --> RTArgs["constant const RTArgs rtArgs"]
-        RTArgs --> rv["rtArgs.vertices"]
-        RTArgs --> ri["rtArgs.indices"]
-        RTArgs --> rt["rtArgs.triTexInfos"]
-        RTArgs --> rd["rtArgs.dynLights"]
-        RTArgs --> ro["rtArgs.instanceOffsets"]
-        RTArgs --> re["rtArgs.emissiveTris"]
-    end
-
-    CPU -.->|"useResource on each buffer"| GPU
+flowchart TB
+    Geometry["Vertices, indices and triangle metadata"] --> Encoder["MTLArgumentEncoder"]
+    Lighting["Dynamic lights and emissive triangles"] --> Encoder
+    Offsets["Instance offsets"] --> Encoder
+    Encoder --> Slot["Argument buffer for this frame"]
+    Slot --> Kernel["raytraceMain at buffer 5"]
+    Scalars["Camera and scalar uniforms"] --> Kernel
 ```
 
-The argument encoder is derived once at `BuildPipeline` time from the
-retained `MTL::Function*` for `raytraceMain`; the arg buffer is shared-
-storage and repopulated each frame. `useResource:MTL::ResourceUsageRead`
-on the compute encoder tells the driver to page each underlying buffer
-in for the dispatch — without those calls the indirect pointer loads
-would read zero.
-
----
+`BuildPipeline` creates the encoder from `raytraceMain`. The compute
+encoder declares the indirectly referenced resources with `useResource`.
+The frame slot protects both the pointers and their upload buffers.
 
 ## 4. Post-processing pipeline
 
-The fragment shader runs 12 stages in a single pass per composite
-drawable. Optional stages are guarded by 5 function constants so the
-compiler dead-code-eliminates them when the matching setting is off:
+```mermaid
+flowchart TB
+    Scene["RT image or temporal output"] --> Color["Warp UVs and select base color"]
+    UI["Indexed overlay and palette"] --> Color
+    Color --> Grade["Bloom, sharpening, tone mapping and grading"]
+    Grade --> Lens["Depth of field, vignette and optional SSAO"]
+    Lens --> Effects["Screen blends, CRT and HUD effects"]
+    Effects --> Out["Chromatic effects, contrast and EDR output"]
+```
+
+These are groups of operations in `fragmentMain`. The renderer selects
+a pipeline using a five-bit mask for SSAO, CRT, Liquid Glass, chromatic
+aberration and HUD contrast. `GetPostFXPipeline` looks up the mask,
+compiles a specialized variant on a miss and falls back to the default
+pipeline if necessary. This in-process lookup differs from the Metal
+binary archive used across launches.
+
+`BuildPipeline` opens `id1/quake_shader_cache.bin` or creates an empty
+archive. The renderer retains the archive until `VID_Shutdown`. It
+serializes to a temporary file beside the cache and renames the file
+only after a successful write. This avoids overwriting a mapped archive.
+
+## 5. Ray tracing and filtering
 
 ```mermaid
 flowchart TB
-    uv[Screen UV] --> W0[Underwater warp]
-    W0 --> W1[Base color lookup]
-    W1 --> W2[Bloom + adaptive sharpen]
-    W2 --> W3[ACES tonemap]
-    W3 --> W4[Color grading]
-    W4 --> W5[Cinematic DoF — crosshair autofocus]
-    W5 --> W6[Vignette]
-
-    W6 --> W7{"fc_ssao and settings.ssao_enabled"}
-    W7 -->|yes| SSAO[SSAO hemisphere]
-    W7 -->|no| W8[Screen blends]
-    SSAO --> W8
-    W8 --> W9{"fc_crt and settings.crt_mode"}
-    W9 -->|yes| CRT[CRT scanlines + phosphor]
-    W9 -->|no| W10
-    CRT --> W10{"fc_liquidglass and settings.liquid_glass_ui"}
-    W10 -->|yes| LG[Liquid Glass HUD band]
-    W10 -->|no| W11
-    LG --> W11{"fc_chroma and settings.chromatic_aberration"}
-    W11 -->|yes| CA[Chromatic aberration]
-    W11 -->|no| W12
-    CA --> W12{"fc_hc_hud and settings.high_contrast_hud"}
-    W12 -->|yes| HC[HUD saturation boost]
-    W12 -->|no| EDR
-    HC --> EDR[EDR highlight expand]
-    EDR --> Out["drawable.texture"]
+    Main["Primary rays and direct lighting"] --> GI{"Half-resolution GI?"}
+    GI -->|No| Inline["Inline diffuse lighting"]
+    GI -->|Yes| Half["Trace smaller grid and reconstruct"]
+    Inline --> Filter["Optional SVGF and spatial denoising"]
+    Half --> Filter
+    Filter --> History["Save filtered history if enabled"]
+    History --> Billboard["Depth-tested particles and sprites"]
+    Billboard --> Temporal{"Temporal scaler active?"}
+    Temporal -->|Yes| Upscale["MetalFX temporal output"]
+    Temporal -->|No| Source["RT texture"]
+    Upscale --> Composite["Composite with overlay"]
+    Source --> Composite
 ```
 
-The default pipeline built at `VID_Init` binds all five function constants
-to `true` via `MTLFunctionConstantValues`, giving identical behavior to
-the pre-specialization code. The infrastructure is ready for a
-settings-hash-keyed pipeline cache that builds specialized variants on
-demand — the variants just aren't wired to the cache yet.
+RT quality 1 skips the diffuse bounce. Levels 2 and 3 use one bounce,
+and level 4 uses two. `r_rt_gi_halfres 1` moves the diffuse term into
+a separate pass when its pipelines and textures exist. A normal buffer
+and depth allow position and orientation reconstruction. A full-size
+apply pass combines lighting before tone mapping. The reduction in ray
+count applies only to the diffuse term.
 
----
+`r_rt_tg` controls the main RT dispatch shape. Automatic mode derives the
+width from `threadExecutionWidth`. A requested square must fit the
+pipeline's maximum thread count. See the [comparison protocol](STAGE_TEST_PLAN.md).
 
-## 5. Denoising pipeline
+### Scaling and interpolation
 
-RT output hits up to three denoise passes depending on cvars.
-
-```mermaid
-flowchart LR
-    RTOut[RT output texture] --> RestirBranch{r_svgf?}
-
-    RestirBranch -->|0: off| NeuralBranch
-    RestirBranch -->|1: reprojection| SVGFReproj[svgfReproject kernel]
-    RestirBranch -->|2: variance| SVGFReproj
-
-    SVGFReproj --> History[(SVGF history texture)]
-    SVGFReproj --> Moments[(moments buffer RG16F)]
-    SVGFReproj --> NeuralBranch
-
-    Moments -->|"r_svgf equals 2"| SVGFVar[svgfVariance kernel]
-    SVGFVar --> Variance[(variance texture R16F)]
-
-    NeuralBranch{neural_denoise?}
-    NeuralBranch -->|off| Final[To MetalFX temporal]
-    NeuralBranch -->|on: env MQ_MPS_DENOISE=1| GPUGauss[MPSImageGaussianBlur]
-    NeuralBranch -->|on: default| Bilateral[Bilateral atrous 2 passes]
-
-    GPUGauss --> Final
-    Bilateral --> Final
-```
+When temporal mode is active, MetalFX receives color, depth, motion and
+jitter after the billboard passes. The compositor samples that output.
+Otherwise it samples the RT texture directly. A spatial scaler creation
+message alone does not establish that the active frame used it.
+`r_frameinterp` can encode an intermediate image on supported systems.
+The present path does not display that image or count it as a second frame.
 
 ### SVGF
 
@@ -414,63 +399,34 @@ Two compute kernels in a single shader library:
 The history + moments + variance textures are RT-resolution (640×480 by
 default) private-storage Metal textures allocated at `VID_Init`.
 
-### Bilateral à-trous
+### Spatial filtering and texture processing
 
-Two-pass edge-preserving filter with tightly-tuned sigmas (`sigmaColor =
-0.035`, `sigmaDepth = 0.02`) and step widths 1, 2. The original 3-pass
-step-width-4 was removed because it bled across pixel-art texel
-boundaries, producing a visible "wrapped in plastic" look.
+`neural_denoise` gates spatial filtering. With it enabled,
+[MQ_CoreML.m](src/macos/MQ_CoreML.m) checks `MQ_MPS_DENOISE=1` to
+opt into MPS Gaussian blur. Otherwise the renderer uses the bilateral
+à-trous shader with step widths 1 and 2. The variance texture can
+modulate the filter. SVGF history is saved before billboard rendering.
 
-### CoreML / MPSGraph path
+The `coreml_textures` setting belongs to a separate atlas upscaler.
+`kCoreMLTexturesSupported` is false in `vid_metal.cpp` after an MPSGraph
+driver crash. Model loading code remains in `MQ_CoreML.m`. The current
+atlas path skips the upscaler even if a saved preference requests it.
+The mesh shader pipeline is also disabled independently by
+`kMeshShadersSupported` following a driver validation crash.
 
-`MQ_CoreML_Init` tries to load `id1/MQ_Denoiser.mlmodelc` and
-`id1/MQ_RealESRGAN.mlmodelc` via `MLModel.modelWithContentsOfURL:` with
-`MLComputeUnitsAll` (ANE preferred). When present the upscaler path
-calls `predictionFromFeatures:` against a baked 240×320 input shape,
-routing pixels through `MLMultiArray` ↔ planar CHW float buffers.
+## 6. ReSTIR direct lighting
 
-The per-frame `MQ_CoreML_Denoise` (the `MQ_MPS_DENOISE=1` Gaussian
-pre-pass) encodes into the caller's in-flight compute command buffer, so
-it is ordered by the buffer itself with no commit and no CPU wait. It
-originally ran on a private queue and had to `waitUntilCompleted` to
-order against the caller's stream — a full GPU round-trip stall in the
-middle of frame encode.
-
-Mismatched input sizes fall through to the MPSGraph path: bilinear 4× →
-depthwise 3×3 unsharp conv → clamp, whose weights are identical to the
-ones `scripts/create_coreml_models.py` bakes into the shipped
-`.mlmodelc`. So swapping in a trained Real-ESRGAN model means replacing
-the `.mlmodelc` bundle and nothing else.
-
----
-
-## 6. ReSTIR DI over emissive surfaces
-
-Reservoir-based many-light direct illumination. Quake's dynamic-light
-array (`cl_dlights[]`) caps at 16 and is fully summed per-pixel — cheap.
-The sampled-light targets are world surface triangles whose atlas centers
-pass an emissive heuristic:
+`r_restir 1` enables sampling of emissive world triangles identified
+from the texture atlas. This complements the existing dynamic lights.
 
 ```mermaid
 flowchart TB
-    subgraph MapLoad["Per map - in BuildRTXWorld"]
-        Atlas[Atlas pixels + TriTexInfo list]
-        Atlas --> Scan["8x8 grid sample per triangle"]
-        Scan --> Heur{"peak_luma > 0.7 OR  maxCh > 0.7 AND chroma > 0.4"}
-        Heur -->|yes| List[_emissiveTriIndices]
-        Heur -->|no| Skip[skip]
-        List --> Upload[_pEmissiveTriBuffer]
-    end
-
-    subgraph PerPixel["Per pixel in raytraceMain"]
-        Upload --> Pick["Stream kRestir=4 fresh candidates (RIS)"]
-        Pick --> Temporal["Merge reprojected reservoir (prev frame, M clamped to 20)"]
-        Temporal --> Spatial["Merge 2 neighbor reservoirs (prev-frame buffer, M clamped to 8)"]
-        Spatial --> Finalize["W = wSum / (M · pHat(chosen))"]
-        Finalize --> Shadow[Cast one shadow ray to chosen centroid]
-        Shadow --> Contrib["add chosen.color × atten × W × 0.15"]
-        Contrib --> Store["write merged reservoir → curReservoirs[pixel]"]
-    end
+    New["Sample four emissive candidates"] --> Merge["Merge at current shading point"]
+    Prev["Prior frame reservoirs"] --> Reproject["Reproject history and read two neighbors"]
+    Reproject --> Merge
+    Merge --> Final["Choose one light and normalize its weight"]
+    Final --> Shadow["Trace a visibility ray"]
+    Final --> Next["Store reservoir for next frame"]
 ```
 
 ### Reservoir reuse
@@ -504,292 +460,173 @@ it was effectively per-frame RIS rather than true ReSTIR.
 
 ---
 
-## 7. ARM64 memory modernization
+## 7. Memory and resource lifetime
 
-Engine limits scaled up for Apple Silicon's unified memory. The constants
-live at their original file locations; what changed are the numeric
-values.
+The platform allocates a 256 MiB engine heap before `Host_Init`.
+[zone.rs](rust/quakecore/src/zone.rs) implements the engine allocation
+interfaces. [pr_edict_arena.rs](rust/quakecore/src/pr_edict_arena.rs)
+owns server entity storage. Do not retain map-owned pointers across
+a level change. Check the active Rust modules and shared headers when
+changing limits. Constants in retired software rasterizer sources do
+not determine Metal buffer sizes.
 
-| Constant       | Original | arm64  | File            | Rationale                        |
-| -------------- | -------- | ------ | --------------- | -------------------------------- |
-| Hunk memory    | 32 MB    | 256 MB | `sys_macos.m`   | Unified memory pool              |
-| Zone memory    | 48 KB    | 512 KB | `zone.c`        | Dynamic allocation headroom      |
-| Edge buffer    | 2,400    | 65,536 | `r_shared.h`    | Complex BSP geometry             |
-| Surface buffer | 800      | 16,384 | `r_shared.h`    | Surface tracking                 |
-| Span buffer    | 3,000    | 65,536 | `r_shared.h`    | Scanline rasterizer spans        |
-| MAX_EDICTS     | 600      | 2,048  | `quakedef.h`    | L2-cache-friendly edict array    |
-| MAX_PARTICLES  | 2,048    | 16,384 | `r_part.c`      | Rich effects                     |
-| MAX_VISEDICTS  | 256      | 2,048  | `client.h`      | Visible entity count             |
-| MAX_EFRAGS     | 640      | 4,096  | `client.h`      | Entity fragments                 |
-| MAX_DLIGHTS    | 32       | 64     | `client.h`      | Dynamic lights                   |
-| MAX_OSPATH     | 128      | 1,024  | `quakedef.h`    | macOS paths                      |
-| MAX_MSGLEN     | 8,000    | 32,000 | `quakedef.h`    | Network messages                 |
-| MAX_DATAGRAM   | 1,024    | 4,096  | `quakedef.h`    | Unreliable packets               |
-
-### Stability hardening
-
-The whole class of software-rasterizer stability bugs is now moot — that
-code is deleted. The scanline edge/span emitters that used to overflow the
-stack (`R_EdgeDrawing`/`R_EmitEdge`) and the `D_WarpScreen` path that
-generated corrupt edge data (infinite loops in `R_InsertNewEdges`) no
-longer exist. Underwater distortion is handled by the Metal fragment
-shader's warp stage. The `r_shared.h` edge/surface/span constants in the
-table above survive only as vestigial cvar seeds (`r_maxedges`/`r_maxsurfs`)
-read by the Rust render front-end (`r_main.rs`); nothing rasterizes against them.
-
----
+Transient CPU writes use the frame slots described above. Map geometry,
+lighting history, GPU pipelines and the shader archive have different
+lifetimes. When tracking a stale image, distinguish a suppressed screen
+update from old scene data or stale history.
 
 ## 8. Audio
 
-Two audio engines run in parallel. Core Audio handles the classic
-Quake mixer output via a lock-free ring buffer; PHASE handles spatial
-audio with real geometric occlusion.
-
 ```mermaid
 flowchart TB
-    subgraph Mixer[Quake mixer - snd_dma.rs (Rust)]
-        SFX[Sound effects] --> Paint[SND_PaintChannels]
-        Paint --> SnBuf[sn.buffer interleaved PCM]
-    end
-
-    SnBuf --> Submit[SNDDMA_Submit]
-    Submit --> Ring[CircleBuffer acquire/release atomics]
-    Ring --> CoreAudio[AudioUnit pull callback]
-    CoreAudio --> Speaker[Output device]
-
-    subgraph PHASE[PHASE spatial]
-        Listener[MQ_PHASE_UpdateListener -vpn,vright,vup]
-        EnvUpdate[MQ_PHASE_UpdateListenerEnvironment -leaf contents]
-        BSP[MQ_PHASE_BuildOcclusionFromBSP] --> Occluder[PHASEOccluder + BSP triangle mesh]
-        Source[MQ_PHASE_PlaySound asset registry] --> Event[PHASESoundEvent per asset]
-        Listener --> Engine[PHASEEngine]
-        EnvUpdate --> Engine
-        Occluder --> Engine
-        Event --> Engine
-        Engine --> Spatializer[HRTF mixer]
-        Spatializer --> Speaker
-    end
+    Start["Load sound and choose a channel"] --> Eligible{"Eligible spatial sound?"}
+    Eligible -->|No| Mix["Rust channel mixer"]
+    Eligible -->|Yes| Try{"PHASE accepts?"}
+    Try -->|Yes| Spatial["PHASE event and spatial listener"]
+    Try -->|No| Mix
+    Mix --> DMA["Quake DMA samples"]
+    DMA --> Ring["Stereo ring buffer"]
+    Ring --> Core["Core Audio callback"]
+    Core --> Output["System audio output"]
+    Spatial --> Output
 ```
 
-### Core Audio ring buffer
+[snd_dma.rs](rust/quakecore/src/snd_dma.rs) keeps player sounds,
+unattenuated UI audio, stereo sounds and loops on the software mixer.
+A sound from an entity other than the view entity can use PHASE if it
+is mono, attenuated and non-looping. Both the PHASE audio mode and the
+spatial switch must be enabled, and the engine must be healthy. A
+successful handoff clears the mixer source to prevent double playback.
+Channel replacement stops the corresponding spatial event.
 
-`CircleBuffer` uses `std::atomic<uint32_t>` head/tail with
-`memory_order_acquire`/`release` fences. A separate monotonic
-`framesConsumed` counter lets `SNDDMA_GetDMAPos` report the right DMA
-index to Quake's mixer — `head` alone is a position inside the proxy
-ring, which is a different size than `sn.buffer`.
+[MQ_PHASE_Audio.m](src/macos/MQ_PHASE_Audio.m) updates the listener
+and builds a BSP occluder from world geometry. The [Core Audio driver](src/macos/snd_coreaudio.cpp)
+tracks consumed stereo frames separately from the proxy ring's indices.
+It reports the DMA cursor as `(consumed_frames * 2) % sn.samples`.
+Submission tracks the painted range so complete laps and wraparound
+can be distinguished. The [native tests](tests/test_ringbuffer.cpp)
+cover these cases.
 
-Sample rate queries the default output device's `kAudioDevicePropertyNominalSampleRate`
-at `SNDDMA_Init` so modern 48 kHz output isn't resampled from 44.1 kHz.
-
-### PHASE BSP occluder
-
-`MQ_PHASE_BuildOcclusionFromBSP` walks `cl.worldmodel->surfaces`, filters
-out sky/liquid faces, fan-triangulates each polygon, and builds an
-`MDLMesh` wrapped in a `PHASEShape` + `PHASEOccluder`. The listener's
-current leaf contents drives a `PHASEGeometricSpreadingDistanceModelParameters`
-swap so underwater / lava / air all have distinct cull distances.
-
----
+`MQ_AUDIO_TRACE=1` prints diagnostic counts at shutdown. Nonzero mixer
+frames and completed PHASE events are evidence of activity inside the
+engine. Verify the selected output device and speaker volume separately.
 
 ## 9. Input
 
-Each input source feeds Quake's `Key_Event` + `IN_Move` callbacks.
-
 ```mermaid
-flowchart LR
-    subgraph macOS[macOS event loop - sys_macos.m]
-        NSE[NSEventMaskAny]
-        NSE --> KD[KeyDown/KeyUp]
-        NSE --> MM[MouseMoved]
-        NSE --> FC[FlagsChanged — modifiers]
-        NSE --> MB[Mouse buttons]
-    end
-
-    KD --> MapKey[Carbon keycode → K_ constant]
-    FC --> ShiftMap["Shift/Ctrl/Option → K_SHIFT, K_CTRL, K_ALT"]
-    MapKey --> KeyEvent[Key_Event]
-    ShiftMap --> KeyEvent
-
-    MM --> Mouse{raw_mouse cvar}
-    Mouse -->|1 default| CGE[CGEvent delta X/Y]
-    Mouse -->|0| NSD[NSEvent deltaX/deltaY]
-    CGE --> MouseXY[mouse_x/mouse_y accumulator]
-    NSD --> MouseXY
-
-    subgraph Controller[in_gamecontroller.mm]
-        GCE[GCExtendedGamepad polling]
-        GCM[GCMotion gyro if available]
-        GCB[GCDeviceBattery]
-        GCE --> IC[IN_Commands — buttons]
-        GCM --> GyroAim[joy_gyro_enabled]
-        GCB --> BatteryWarn[Low-battery Con_Printf]
-    end
-
-    MouseXY --> INMove[IN_Move yaw/pitch]
-    IC --> KeyEvent
-    GyroAim --> INMove
-
-    INMove --> Host[Host_Frame]
-    KeyEvent --> Host
-
-    subgraph Haptics[Core Haptics]
-        IC --> IFP[Per-weapon adaptive trigger]
-        IFP --> DS[DualSense setMode Weapon/Vibration]
-        IC --> HapticEvent[IN_PlayWeaponHaptic]
-    end
+flowchart TB
+    Events["AppKit events"] --> Focus{"Launcher handling input?"}
+    Focus -->|Yes| Swift["SwiftUI controls"]
+    Focus -->|No| Keys["Key events and mouse deltas"]
+    Pad["GameController"] --> Buttons["Button to key mapping"]
+    Buttons --> Keys
+    Pad --> Axes["Stick and optional gyro input"]
+    Keys --> Client["Rust keys and client movement"]
+    Axes --> Client
 ```
 
-Modifier keys arrive as `NSEventTypeFlagsChanged` events, not
-KeyDown/KeyUp. The dispatch table translates bitmask transitions to
-Quake's `Key_Event(K_SHIFT, down)` etc., which then populates
-`shift_down` in `keys.c` so the console's `keyshift[]` table converts
-`-` → `_`, `1` → `!`, etc. This is the code path the initial "underscore
-doesn't work in console" bug landed on.
+[sys_macos.m](src/macos/sys_macos.m) handles Tab and Escape for the
+launcher and translates modifier changes into key events. Mouse capture
+depends on the active window and the game input destination. Benchmarks
+skip normal mouse capture. [keys.rs](rust/quakecore/src/keys.rs) resolves
+bindings, including shifted console characters. The [controller bridge](src/macos/in_gamecontroller.mm)
+supplies stick motion and optional gyro deltas. See the
+[button mapping](README.md#controls).
 
----
+### Haptics
 
-## 10. SwiftUI launcher ↔ engine bridge
+The Rust client calls the native controller bridge from three paths.
+[cl_parse.rs](rust/quakecore/src/cl_parse.rs) passes the active weapon,
+[view.rs](rust/quakecore/src/view.rs) passes the damage count and
+[cl_tent.rs](rust/quakecore/src/cl_tent.rs) supplies explosion distance.
+The bridge selects a weapon pattern or scales the impulse by severity
+or distance. Check the controller capability and `haptic_intensity`
+before diagnosing missing feedback.
+
+## 10. Launcher and configuration
+
+```mermaid
+sequenceDiagram
+    participant L as SwiftUI
+    participant B as Settings bridge
+    participant E as Engine
+    participant Q as Command queue
+    L->>B: Save or apply preferences
+    B->>E: Update settings and mapped cvars
+    L->>B: Request a map, save, demo or connection
+    B->>Q: Queue console command
+    Q->>E: Execute on the host thread
+```
+
+[MetalQuakeLauncher.swift](src/macos/MetalQuakeLauncher.swift) stores
+preferences with `@AppStorage`. [MetalQuakeBridge.m](src/macos/MetalQuakeBridge.m)
+reads saved keys and maps selected fields to engine settings. A launch
+can read values from several places.
+
+1. `metal_quake.cfg` supplies saved numeric settings before video setup.
+2. Normal startup reads saved launcher preferences after `Host_Init`.
+3. Quake startup scripts execute `config.cfg`. The bridge restores
+   explicitly saved audio levels once before `autoexec.cfg` or, for mods
+   skipping that file, during `stuffcmds`.
+4. Later console or command-line volume overrides take priority.
+
+`Host_WriteConfiguration` skips dedicated, `-timedemoexit` and `-mqbench`
+shutdown paths. The native settings writer is separate and skips
+`-mqbench`. Use temporary game directories when automating tests that
+might otherwise write settings. The test scripts do this for audio,
+loading and real-time benchmarking.
+
+## 11. Build and distribution
 
 ```mermaid
 flowchart TB
-    subgraph SwiftUI[SwiftUI launcher - MetalQuakeLauncher.swift]
-        Store[MQSettingsStore AppStorage]
-        Store --> Maps[Maps tab]
-        Store --> Saves[Saves tab]
-        Store --> Demos[Demos tab]
-        Store --> MP[Multiplayer tab]
-        Store --> Settings[Settings tab]
-        Store --> About[About tab]
-    end
-
-    subgraph Bridge[MetalQuakeBridge.m C ABI]
-        BridgeFuncs["MQBridge_*()"]
-        BridgeFuncs --> Cvars[Cvar_SetValue]
-        BridgeFuncs --> Cbuf[Cbuf_AddText - console queue]
-        BridgeFuncs --> SaveCfg[MQ_SaveSettings]
-    end
-
-    subgraph Engine[Engine]
-        CvarStore[cvar_vars linked list]
-        SettingsStruct[MetalQuakeSettings struct]
-        Cbuffer[Console command buffer]
-    end
-
-    Maps --> BridgeFuncs
-    Saves --> BridgeFuncs
-    Demos --> BridgeFuncs
-    MP --> BridgeFuncs
-
-    Settings --> |onChange hot reload| BridgeFuncs
-    Settings --> |Apply button| BridgeFuncs
-
-    BridgeFuncs --> SyncSettings[MQBridge_SyncSettings - UserDefaults to struct to cvars]
-    Cvars --> CvarStore
-    Cbuf --> Cbuffer
-    SaveCfg --> Disk[id1/metal_quake.cfg]
-
-    SyncSettings --> SettingsStruct
+    Cargo["Cargo release with engine feature"] --> Lib["libquakecore.a"]
+    C["C shims and native platform code"] --> Link["Link executable"]
+    Swift["SwiftUI launcher object"] --> Link
+    Lib --> Link
+    Shader["Metal source files"] --> AIR["AIR objects and quake_rt.metallib"]
+    AIR --> Bundle["build/Quake.app"]
+    Link --> Bundle
+    Bundle --> Sign["Code signing"]
 ```
 
-### Settings persistence
+Use [build.sh](build.sh) from the repository root. Rust uses release
+optimization, fat LTO and a single codegen unit. Native compilation uses
+the local CPU target. The build caches native objects under `build_obj/`.
+`STRICT_BUILD=1` treats a Swift compile failure as fatal. The script
+copies the executable and shader library into the app. Game data remains
+external. The renderer also compiles embedded Metal source at runtime,
+so a successful build does not exercise all pipeline creation paths.
 
-- `Metal_Renderer_Main.cpp` owns `MetalQuakeSettings* MQ_GetSettings()`.
-- `MQ_InitSettings` populates defaults.
-- `MQ_LoadSettings("id1/metal_quake.cfg")` runs at `Host_Init` — parses
-  key/value lines, skipping `//` comments (the comment-line bug caught
-  by `tests/test_settings.cpp` was that `fscanf` aborted on the header).
-- `MQ_SaveSettings` writes all 28 struct fields on shutdown and after
-  Apply-button clicks.
-- The SwiftUI side uses `@AppStorage` keys prefixed `mq_*`;
-  `MQBridge_SyncSettings` reads them into the C struct and pushes into
-  cvars.
+### Build and diagnostic switches
 
-### Console command interplay
+| Variable | Where to use it | Effect |
+| --- | --- | --- |
+| `STRICT_BUILD=1` | Build | Stop on a Swift compiler failure |
+| `MQ_SIGN_IDENTITY` | Build | Select the signing identity. The local default is ad hoc. |
+| `MQ_AUDIO_TRACE=1` | Run | Print Core Audio and PHASE counters at shutdown |
+| `MQ_CAPTURE_DIR` | Run | Save composited PNGs to an existing directory |
+| `MQ_MPS_DENOISE=1` | Run | Try MPS Gaussian blur when spatial denoising is enabled |
+| `MQ_BENCH_ARGS` | Classic timedemo script | Supply extra engine arguments for a comparison |
 
-The Maps / Saves / Demos / Multiplayer tabs all funnel through
-`Cbuf_AddText` rather than calling engine primitives directly — they
-queue console commands like `map e1m1`, `load quick`, `playdemo demo1`,
-`connect 192.168.1.5:27500`. This ensures every UI action is also
-reachable from the console and goes through Quake's normal command
-parsing.
+The build can continue after a signing warning. Verify the resulting
+bundle with `codesign --verify --deep --strict build/Quake.app`.
+For audio tracing and screenshot capture, unset the variable to turn
+the hook off. Those hooks test for its presence.
 
-### SharePlay
+## 12. Test coverage
 
-`QuakeGroupActivity: GroupActivity` is declared in the Swift launcher
-with `@objc(MQSharePlayManager)` pinning so `NSClassFromString` can find
-the ObjC-exported class. The C bridge in `MQ_Ecosystem.m` looks up the
-class by name and calls `observeIncoming` / `startSession(serverAddress:mapName:)`
-via `performSelector:` / `NSInvocation` so the engine never has to link
-Swift concurrency directly.
+See [tests/README.md](tests/README.md) for commands and
+[STAGE_TEST_PLAN.md](STAGE_TEST_PLAN.md) for recorded results.
 
----
-
-## 11. Build & distribution
-
-```mermaid
-flowchart LR
-    Rust[rust/quakecore] --> Cargo["cargo build --release --features engine"]
-    Cargo --> LibQC[libquakecore.a]
-    Src[src/core 2 shims + src/macos] --> Clang[clang / clang++]
-    Swift[MetalQuakeLauncher.swift] --> Swiftc[swiftc]
-    Metal[*.metal files] --> MetalToolchain["xcrun metal + metallib"]
-
-    Clang --> Obj[build_obj/*.o]
-    Swiftc --> Obj
-    MetalToolchain --> Metallib[quake_rt.metallib]
-
-    Obj --> Link[clang++ link]
-    LibQC --> Link
-    Link --> Bin[quake_metal binary]
-    Bin --> Bundle[build/Quake.app bundle]
-    Metallib --> Bundle
-    InfoPlist[Info.plist heredoc] --> Bundle
-
-    Bundle --> Sign{"MQ_SIGN_IDENTITY set?"}
-    Sign -->|No| AdHoc[codesign --sign -]
-    Sign -->|Yes| DevID[codesign --sign DevID Application + options runtime]
-    DevID --> Notary["ditto + notarytool submit + stapler staple"]
-```
-
-The build script (`./build.sh`) does incremental compile keyed on
-clang `-MMD` depfiles (`build_obj/*.d`) — an object rebuilds when its
-source **or any header prerequisite** changes, not just the translation
-unit's own mtime. It weak-links MetalFX + PHASE so older macOS versions boot but
-degrade, and generates the bundle's `Info.plist` via a heredoc. Metal
-shaders compile through `xcrun metal`; the Metal Toolchain is a separate
-Xcode download (`xcodebuild -downloadComponent MetalToolchain`) on
-macOS 15+.
-
----
-
-## 12. Test harness
-
-`tests/run.sh` compiles + runs each `test_*.cpp` as a standalone
-executable. Tests that reference `MQ_GetSettings` / `MQ_SaveSettings`
-auto-link `Metal_Renderer_Main.cpp`; others (like the address-compare
-semantics test) are self-contained.
-
-Current coverage:
-
-| Test                  | Coverage | Catches                                      |
-| --------------------- | -------- | -------------------------------------------- |
-| `test_settings.cpp`   | 34 fields| `MQ_Save`/`MQ_Load` round trip + defaults    |
-| `test_addr.cpp`       | 4 cases  | `UDP_AddrCompare` semantics contract         |
-| `test_ringbuffer.cpp` | 3 cases  | `CircleBuffer` wrap-around, underrun, and a 2M-frame concurrent SPSC hand-off (no tears, FIFO order, monotonic `framesConsumed`) |
-
-The ring-buffer test exercises the lock-free audio hand-off described in
-§8. `CircleBuffer` was extracted into `src/macos/circlebuffer.hpp` so the
-test can include it without linking Core Audio.
-
-The settings test caught a real regression: the fscanf loop in
-`MQ_LoadSettings` was aborting at the top-of-file `//` comment line,
-silently dropping every saved setting on load. The line-oriented `fgets`
-+ comment-skip rewrite is what replaced it.
-
-The differential suites in `rust/difftest` compare Rust output with
-frozen C implementations. See [tests/README.md](tests/README.md) for
-those checks, audio playback tests and loading recovery.
+| Question | Check |
+| --- | --- |
+| Does the Rust implementation match reference behavior on tested inputs? | Release workspace tests in `rust/` |
+| Do engine-only routines work? | `cargo test -p quakecore --features engine --lib` in `rust/` |
+| Do settings, addresses and audio buffers behave correctly? | `tests/run.sh` |
+| Do serial and parallel states agree in the scripted scenario? | `tests/verify_sim.sh` |
+| Does drawing resume after sign-on and a failed demo? | `tests/verify_loading.py` |
+| Does audio reach the mixer and spatial event paths? | `tests/verify_audio.py` |
 
 ### Performance measurement
 
@@ -827,7 +664,7 @@ command buffers, averaged over 60 frames).
 
 ## 13. Cvar reference
 
-New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
+These defaults apply before saved settings or console overrides. See the [startup sequence](#settings-and-startup) for precedence.
 
 | Cvar                   | Default | Where                          | Effect                                                        |
 | ---------------------- | ------- | ------------------------------ | ------------------------------------------------------------- |
@@ -835,7 +672,7 @@ New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
 | `r_rt_gi_halfres` | 0 | `vid_metal.cpp` | Separate diffuse GI pass at half width and height. Requires RT quality ≥ 2 and both GI pipelines. |
 | `r_rt_tg` | 0 | `vid_metal.cpp` | Square RT groups of 8, 16 or 32 threads per side. Invalid or oversized requests fall back to automatic sizing. |
 | `r_svgf`               | 0       | `vid_metal.cpp`                | 0 off, 1 reprojection, 2 full variance-guided                 |
-| `r_frameinterp`        | 0       | `vid_metal.cpp`                | MetalFX Frame Interpolation                                   |
+| `r_frameinterp`        | 0       | `vid_metal.cpp`                | Encode only, no extra presentation                                   |
 | `r_rt_split_blas`      | 1       | `vid_metal.cpp`                | Split world + entity BLAS with instance offsets (0 = legacy whole-scene BLAS) |
 | `r_gpuprofile`         | 0       | `vid_metal.cpp`                | 60-frame avg: BuildRTX phases + sem/drawable/encode/GPU split |
 | `r_restir`             | 0       | `vid_metal.cpp`                | ReSTIR DI over emissive world triangles                       |
@@ -846,27 +683,26 @@ New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
 | `joy_gyro_yaw`         | 30      | `in_gamecontroller.mm`         | Gyro yaw sensitivity                                          |
 | `joy_gyro_pitch`       | 20      | `in_gamecontroller.mm`         | Gyro pitch sensitivity                                        |
 | `joy_sensitivity`      | 1.0     | `in_gamecontroller.mm`         | Stick/controller global scale                                 |
-| `showfps`              | 0       | `screen.c`                     | Top-right FPS overlay (0.25s smoothed)                        |
+| `showfps`              | 0       | `screen.rs`                     | Top-right FPS overlay (0.25s smoothed)                        |
 
-Settings-struct-driven (set via launcher or in-game menu rather than
-raw cvar): `fov`, `gamma`, `hud_scale`, `crt_mode`, `ssao_enabled`,
-`edr_enabled`, `underwater_fx`, `liquid_glass_ui`, `chromatic_aberration`,
-`high_contrast_hud`, `neural_denoise`, `mesh_shaders`, `spatial_audio`,
-`audio_mode`, `master_volume`, `music_volume`, `haptic_intensity`,
-`controller_deadzone`, `raw_mouse`, `invert_y`, `auto_aim`,
-`mouse_sensitivity`, `rt_quality`, `metalfx_mode`, `metalfx_scale`,
-`coreml_textures`, `subtitles`.
+### Simulation controls
 
-Console commands: `mq_info` dumps current state, `dumpcvars` lists every
-registered cvar.
+| Cvar | Default | Effect |
+| --- | --- | --- |
+| `sv_parallel` | 1 | 0 serial, 1 hybrid, 2 hybrid with serial self-check |
+| `sv_statehash` | 0 | 1 per-frame checksums, 2 adds entity dumps |
+| `sv_simframes` | 0 | Stop after the requested number of hashed frames |
+| `sv_simprof` | 0 | Periodic physics timings |
+| `sv_debris` | 0 | Enable extra engine-managed debris |
 
----
+Use `dumpcvars` to inspect registered cvars. Settings such as `rt_quality`,
+`metalfx_scale`, `neural_denoise` and `spatial_audio` belong to
+[MetalQuakeSettings](src/macos/Metal_Settings.h). Use the corresponding
+settings interface or file for them.
 
-## 14. Deferred / honest scope-outs
+## 14. Scope and limitations
 
-| Item                                      | Status                              | Why                                                                                     |
-| ----------------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------- |
-| PostFX pipeline cache over 5 FCV variants | Wired                               | `GetPostFXPipeline(mask)` builds + caches a specialized variant per 5-bit settings mask; selected per-frame in the composite pass. Disabled stages are dead-code-eliminated instead of runtime-branched. |
-| Trained Real-ESRGAN weights               | Load path ready                     | `.mlmodelc` is deterministic conv; trained weights need a training pipeline we don't run|
-| macOS Game Mode assertions                | Info.plist category set             | Gates require runtime assertion + Game Center sign-in                                   |
-| App Sandbox entitlements                  | Not configured                      | Distribution via Mac App Store would need a sandbox plist + access prompts              |
+The [status report](PROGRESS.md) tracks disabled and experimental
+features. The reproducible tests cover local gameplay and selected
+renderer, audio and simulation paths. They do not exercise every
+controller, multiplayer session, entitlement or third-party mod.
